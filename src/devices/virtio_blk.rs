@@ -39,14 +39,21 @@ const SECTOR_SIZE: u64 = 512;
 const QUEUE_MAX_SIZE: u16 = 256;
 const QUEUE_REQUEST: u32 = 0;
 
-/// Alignment for the scratch buffer.
+/// Alignment of bounce buffers, as O_DIRECT requires.
 const IO_ALIGN: usize = 4096;
-/// Initial scratch capacity.
-const SCRATCH_INITIAL: usize = 64 * 1024;
 
-const RING_USER_READ: u64 = 1;
-const RING_USER_WRITE: u64 = 2;
-const RING_USER_FSYNC: u64 = 3;
+/// Requests in flight at once, which is also the io_uring queue depth.
+const MAX_INFLIGHT: usize = 128;
+/// New requests wait while the bounce buffers in flight hold at least this many bytes.
+const INFLIGHT_BYTES_SOFT_MAX: usize = 8 * 1024 * 1024;
+/// Idle bounce buffers kept for reuse hold at most this many bytes.
+const POOL_RETAIN_MAX: usize = 4 * 1024 * 1024;
+/// Largest transfer the kernel accepts in one read or write.
+const RW_CHUNK_MAX: usize = 0x7fff_f000;
+
+/// `VIRTIO_BLK_T_GET_ID` answer, NUL-padded to `DEVICE_ID_LEN` bytes.
+const DEVICE_ID: &[u8] = b"kitsune-blk";
+const DEVICE_ID_LEN: usize = 20;
 
 /// Bytes of `struct virtio_blk_config` we expose (through `blk_size`).
 const CONFIG_LEN: usize = 24;
@@ -79,17 +86,19 @@ struct BlockDisk {
     use_direct: bool,
     /// Host O_DIRECT alignment from `st_blksize` (at least [`SECTOR_SIZE`]).
     direct_align: u64,
-    scratch: AlignedBuf,
+    pool: BufPool,
+    /// `None` when the kernel offers no usable io_uring. Requests then run one at a time with
+    /// blocking syscalls.
     ring: Option<io_uring::IoUring>,
 }
 
-/// Page-aligned reusable host buffer.
+/// Page-aligned host buffer that carries request data between the guest and the disk.
 struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
 }
 
-// SAFETY: exclusive use on the block worker thread.
+// SAFETY: a buffer is owned by one request or by the pool, both confined to the worker thread.
 unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
@@ -98,44 +107,21 @@ impl AlignedBuf {
         let layout =
             std::alloc::Layout::from_size_align(cap, IO_ALIGN).map_err(|e| e.to_string())?;
         // SAFETY: layout has non-zero size and valid alignment.
-        let ptr = unsafe { std::alloc::alloc(layout) };
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err("aligned buffer allocation failed".into());
         }
         Ok(Self { ptr, cap })
     }
 
-    fn ensure(&mut self, need: usize) -> Result<(), String> {
-        if need <= self.cap {
-            return Ok(());
-        }
-        let new_cap = need.next_multiple_of(IO_ALIGN);
-        let old_layout =
-            std::alloc::Layout::from_size_align(self.cap, IO_ALIGN).map_err(|e| e.to_string())?;
-        let new_layout =
-            std::alloc::Layout::from_size_align(new_cap, IO_ALIGN).map_err(|e| e.to_string())?;
-        // SAFETY: ptr was allocated with old_layout; new size is larger.
-        let new_ptr = unsafe { std::alloc::realloc(self.ptr, old_layout, new_layout.size()) };
-        if new_ptr.is_null() {
-            return Err("aligned buffer reallocation failed".into());
-        }
-        self.ptr = new_ptr;
-        self.cap = new_cap;
-        Ok(())
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is valid for `cap` initialized bytes and borrowed uniquely through `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
     }
 
-    fn as_mut(&mut self, len: usize) -> Result<&mut [u8], String> {
-        self.ensure(len)?;
-        // SAFETY: ptr is valid for `cap` bytes; len <= cap after ensure.
-        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, len) })
-    }
-
-    fn as_slice(&self, len: usize) -> Result<&[u8], String> {
-        if len > self.cap {
-            return Err("scratch buffer too small".into());
-        }
-        // SAFETY: ptr is valid for `cap` bytes.
-        Ok(unsafe { std::slice::from_raw_parts(self.ptr, len) })
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is valid for `cap` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
     }
 }
 
@@ -148,6 +134,31 @@ impl Drop for AlignedBuf {
         unsafe {
             let layout = std::alloc::Layout::from_size_align_unchecked(self.cap, IO_ALIGN);
             std::alloc::dealloc(self.ptr, layout);
+        }
+    }
+}
+
+/// Idle bounce buffers, kept so steady I/O does not allocate per request.
+#[derive(Default)]
+struct BufPool {
+    free: Vec<AlignedBuf>,
+    bytes: usize,
+}
+
+impl BufPool {
+    /// Buffer of at least `len` bytes.
+    fn take(&mut self, len: usize) -> Result<AlignedBuf, String> {
+        self.free
+            .pop()
+            .inspect(|buf| self.bytes -= buf.cap)
+            .filter(|buf| buf.cap >= len)
+            .map_or_else(|| AlignedBuf::new(len), Ok)
+    }
+
+    fn put(&mut self, buf: AlignedBuf) {
+        if self.bytes + buf.cap <= POOL_RETAIN_MAX {
+            self.bytes += buf.cap;
+            self.free.push(buf);
         }
     }
 }
@@ -215,8 +226,6 @@ impl VirtioBlock {
         mmio.register_ioeventfds(vm)
             .map_err(crate::error::Error::KvmIoctl)?;
 
-        let scratch = AlignedBuf::new(SCRATCH_INITIAL).map_err(crate::error::Error::Block)?;
-        let ring = io_uring::IoUring::new(8).ok();
         let use_direct = opened.direct_file.is_some();
         let dev = super::virtio_dev::VirtioDev::new(
             VIRTIO_MMIO_BASE,
@@ -234,13 +243,13 @@ impl VirtioBlock {
                 buffered_file: opened.buffered_file,
                 use_direct,
                 direct_align: opened.direct_align,
-                scratch,
-                ring,
+                pool: BufPool::default(),
+                ring: open_ring(),
             })),
         })
     }
 
-    /// Start the queue worker (polls the QueueNotify ioeventfd).
+    /// Start the queue worker (polls the QueueNotify ioeventfd and io_uring completions).
     pub fn start_worker(&self, mem: vm_memory::GuestMemoryMmap<()>) -> crate::error::Result<()> {
         let Some(reservation) = self.dev.reserve() else {
             return Ok(());
@@ -442,6 +451,592 @@ fn logical_block_size(fd: libc::c_int) -> u64 {
     }
 }
 
+/// io_uring with every opcode the worker submits, or `None` when the kernel lacks one of them.
+fn open_ring() -> Option<io_uring::IoUring> {
+    let ring = io_uring::IoUring::new(MAX_INFLIGHT as u32).ok()?;
+    let mut probe = io_uring::Probe::new();
+    ring.submitter().register_probe(&mut probe).ok()?;
+    [
+        io_uring::opcode::Read::CODE,
+        io_uring::opcode::Write::CODE,
+        io_uring::opcode::Fsync::CODE,
+    ]
+    .into_iter()
+    .all(|code| probe.is_supported(code))
+    .then_some(ring)
+}
+
+/// Bounce-buffered disk transfer and how far it has progressed.
+struct Transfer {
+    buf: AlignedBuf,
+    offset: u64,
+    len: usize,
+    done: usize,
+    /// Whether the next syscall goes to the O_DIRECT descriptor.
+    direct: bool,
+}
+
+/// Host I/O a request waits for.
+enum Op {
+    Read(Transfer),
+    Write(Transfer),
+    Flush,
+}
+
+impl Op {
+    /// Submission entry for the part of this operation that is still outstanding.
+    fn sqe(&mut self, disk: &BlockDisk) -> io_uring::squeue::Entry {
+        match self {
+            Self::Read(t) => {
+                let fd = io_uring::types::Fd(disk.io_fd(t.direct));
+                let chunk = &mut t.buf.as_mut_slice()[t.done..t.len];
+                let len = chunk.len().min(RW_CHUNK_MAX) as u32;
+                io_uring::opcode::Read::new(fd, chunk.as_mut_ptr(), len)
+                    .offset(t.offset + t.done as u64)
+                    .build()
+            }
+            Self::Write(t) => {
+                let fd = io_uring::types::Fd(disk.io_fd(t.direct));
+                let chunk = &t.buf.as_slice()[t.done..t.len];
+                let len = chunk.len().min(RW_CHUNK_MAX) as u32;
+                io_uring::opcode::Write::new(fd, chunk.as_ptr(), len)
+                    .offset(t.offset + t.done as u64)
+                    .build()
+            }
+            Self::Flush => {
+                io_uring::opcode::Fsync::new(io_uring::types::Fd(disk.buffered_file.as_raw_fd()))
+                    .flags(io_uring::types::FsyncFlags::DATASYNC)
+                    .build()
+            }
+        }
+    }
+}
+
+/// What a decoded request needs.
+enum Decoded {
+    /// Host I/O.
+    Io(Op),
+    /// An immediate answer: the status, and the data bytes already written to the guest.
+    Reply(u8, usize),
+}
+
+/// What a completion event leaves to do for its request.
+enum Next {
+    /// Report this status to the guest.
+    Done(u8),
+    /// Submit the rest of the transfer.
+    Resubmit,
+    /// Run the rest with blocking syscalls.
+    Block,
+}
+
+/// Chain taken off the request queue, with the transport state it was popped under.
+struct Popped<'m> {
+    chain: virtio_queue::DescriptorChain<&'m vm_memory::GuestMemoryMmap<()>>,
+    epoch: u64,
+    capacity_sectors: u64,
+    readonly: bool,
+    driver_features: u64,
+}
+
+/// Guest request from the moment its host I/O starts until its result is reported.
+struct Request<'m> {
+    head: u16,
+    /// Transport reset count when the chain was popped.
+    epoch: u64,
+    op: Op,
+    /// Guest buffer that receives read data.
+    data: virtio_queue::Writer<'m>,
+    status_byte: virtio_queue::Writer<'m>,
+}
+
+/// Used-ring entry waiting to be published.
+#[derive(Debug, Clone, Copy)]
+struct Used {
+    head: u16,
+    epoch: u64,
+    len: u32,
+}
+
+/// Block worker state: the requests in flight and the results not yet visible to the guest.
+struct Worker<'a> {
+    transport: &'a std::sync::Mutex<BlockTransport>,
+    mem: &'a vm_memory::GuestMemoryMmap<()>,
+    disk: &'a mut BlockDisk,
+    /// In-flight requests, indexed by io_uring `user_data`.
+    slots: Vec<Option<Request<'a>>>,
+    inflight_bytes: usize,
+    /// Slots whose submission entry the kernel has not taken yet, oldest first.
+    queued: Vec<usize>,
+    /// Results the guest cannot see yet.
+    used: Vec<Used>,
+    /// Transport reset count last seen. A request popped under an earlier count is dropped
+    /// without touching the guest.
+    epoch: u64,
+    /// Set once submitting fails. Requests then run with blocking syscalls.
+    ring_failed: bool,
+}
+
+impl<'a> Worker<'a> {
+    fn new(
+        transport: &'a std::sync::Mutex<BlockTransport>,
+        mem: &'a vm_memory::GuestMemoryMmap<()>,
+        disk: &'a mut BlockDisk,
+    ) -> Self {
+        Self {
+            transport,
+            mem,
+            disk,
+            slots: std::iter::repeat_with(|| None).take(MAX_INFLIGHT).collect(),
+            inflight_bytes: 0,
+            queued: Vec::new(),
+            used: Vec::new(),
+            epoch: 0,
+            ring_failed: false,
+        }
+    }
+
+    /// Serve the queue until `stop` is set.
+    fn run(
+        &mut self,
+        kick: &vmm_sys_util::eventfd::EventFd,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> crate::error::Result<()> {
+        let mut result = Ok(());
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut fds = [
+                libc::pollfd {
+                    fd: kick.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                // The ring becomes readable when completions are ready. poll ignores the
+                // negative descriptor used when there is no ring.
+                libc::pollfd {
+                    fd: self.disk.ring.as_ref().map_or(-1, |ring| ring.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: poll on descriptors owned for the worker lifetime.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                result = Err(crate::error::Error::Block(format!("poll: {err}")));
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if fds[0].revents != 0 {
+                let _ = kick.read();
+            }
+            if let Err(e) = self.pump() {
+                eprintln!("kitsune: virtio-blk: {e}");
+            }
+        }
+        self.drain();
+        result
+    }
+
+    /// Reap completions, start waiting guest requests, and publish results until nothing moves.
+    fn pump(&mut self) -> crate::error::Result<()> {
+        let mut result = Ok(());
+        loop {
+            let progress = self.reap() + self.admit();
+            self.submit();
+            if let Err(e) = self.publish()
+                && result.is_ok()
+            {
+                result = Err(e);
+            }
+            if progress == 0 {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Handle every completion the ring has ready and return how many there were.
+    fn reap(&mut self) -> usize {
+        let Some(ring) = self.disk.ring.as_mut() else {
+            return 0;
+        };
+        let completions: Vec<(usize, i32)> = ring
+            .completion()
+            .map(|cqe| (cqe.user_data() as usize, cqe.result()))
+            .collect();
+        if completions.is_empty() {
+            return 0;
+        }
+        self.epoch = self
+            .transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mmio
+            .reset_count();
+        completions
+            .iter()
+            .for_each(|&(slot, res)| self.complete(slot, res));
+        // A ring that can no longer submit is only kept until the kernel has returned every
+        // request it was given.
+        if self.ring_failed && self.slots.iter().all(Option::is_none) {
+            self.disk.ring = None;
+        }
+        completions.len()
+    }
+
+    /// Advance the request in `slot` by one completion event.
+    fn complete(&mut self, slot: usize, res: i32) {
+        let Some(req) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        let after_error = || match -res {
+            libc::EINTR | libc::EAGAIN => Next::Block,
+            _ => Next::Done(VIRTIO_BLK_S_IOERR),
+        };
+        let next = match &mut req.op {
+            Op::Read(t) | Op::Write(t) => match res {
+                1.. => {
+                    t.done += res as usize;
+                    if t.done >= t.len {
+                        Next::Done(VIRTIO_BLK_S_OK)
+                    } else {
+                        t.direct = t.direct
+                            && is_direct_aligned(
+                                t.offset + t.done as u64,
+                                t.len - t.done,
+                                self.disk.direct_align,
+                            );
+                        Next::Resubmit
+                    }
+                }
+                // The file ends inside the advertised capacity.
+                0 => Next::Done(VIRTIO_BLK_S_IOERR),
+                _ if t.direct && res == -libc::EINVAL => {
+                    self.disk
+                        .disable_direct("EINVAL on the O_DIRECT descriptor");
+                    t.direct = false;
+                    Next::Resubmit
+                }
+                _ => after_error(),
+            },
+            Op::Flush if res >= 0 => Next::Done(VIRTIO_BLK_S_OK),
+            Op::Flush => after_error(),
+        };
+        match next {
+            Next::Done(status) => self.finish(slot, status),
+            Next::Resubmit => self.dispatch(slot, false),
+            Next::Block => self.dispatch(slot, true),
+        }
+    }
+
+    /// Start guest requests while a slot and bounce-buffer budget are free. Returns how many
+    /// chains were taken off the queue.
+    fn admit(&mut self) -> usize {
+        std::iter::from_fn(|| {
+            let slot = self
+                .slots
+                .iter()
+                .position(Option::is_none)
+                .filter(|_| self.inflight_bytes < INFLIGHT_BYTES_SOFT_MAX)?;
+            let popped = self.pop()?;
+            self.start(slot, popped);
+            Some(())
+        })
+        .count()
+    }
+
+    fn pop(&mut self) -> Option<Popped<'a>> {
+        let mut t = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch = t.mmio.reset_count();
+        let chain = t
+            .mmio
+            .queue_mut(QUEUE_REQUEST)
+            .filter(|queue| queue.ready())?
+            .pop_descriptor_chain(self.mem)?;
+        Some(Popped {
+            chain,
+            epoch: self.epoch,
+            capacity_sectors: t.capacity_sectors,
+            readonly: t.readonly,
+            driver_features: t.mmio.driver_features(),
+        })
+    }
+
+    /// Decode a popped chain. A request that needs host I/O goes to `slot`. Any other is
+    /// answered right away.
+    fn start(&mut self, slot: usize, popped: Popped<'a>) {
+        let Popped {
+            chain,
+            epoch,
+            capacity_sectors,
+            readonly,
+            driver_features,
+        } = popped;
+        let head = chain.head_index();
+        // The status is the last writable byte. A chain without one cannot report anything.
+        let parsed = virtio_queue::Reader::new(self.mem, chain.clone())
+            .ok()
+            .zip(virtio_queue::Writer::new(self.mem, chain).ok())
+            .and_then(|(mut reader, mut data)| {
+                let hdr = reader.read_obj::<VirtioBlkReqHdr>().ok()?;
+                let data_len = data.available_bytes().checked_sub(1)?;
+                let status_byte = data.split_at(data_len).ok()?;
+                Some((hdr, reader, data, data_len, status_byte))
+            });
+        let Some((hdr, mut reader, mut data, data_len, status_byte)) = parsed else {
+            self.used.push(Used {
+                head,
+                epoch,
+                len: 0,
+            });
+            return;
+        };
+
+        let readonly = readonly || driver_features & VIRTIO_BLK_F_RO != 0;
+        let capacity = capacity_sectors * SECTOR_SIZE;
+        // Byte offset of a transfer of `len` bytes, if it lies inside the disk.
+        let offset_of = |len: usize| {
+            hdr.sector.checked_mul(SECTOR_SIZE).filter(|offset| {
+                offset
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= capacity)
+            })
+        };
+        let failed = Decoded::Reply(VIRTIO_BLK_S_IOERR, 0);
+        let decoded = match hdr.type_ {
+            VIRTIO_BLK_T_IN => match offset_of(data_len) {
+                None => failed,
+                Some(_) if data_len == 0 => Decoded::Reply(VIRTIO_BLK_S_OK, 0),
+                Some(offset) => self
+                    .disk
+                    .transfer(offset, data_len)
+                    .map_or(failed, |t| Decoded::Io(Op::Read(t))),
+            },
+            VIRTIO_BLK_T_OUT => {
+                let len = reader.available_bytes();
+                match offset_of(len).filter(|_| !readonly) {
+                    None => failed,
+                    Some(_) if len == 0 => Decoded::Reply(VIRTIO_BLK_S_OK, 0),
+                    Some(offset) => self
+                        .disk
+                        .transfer(offset, len)
+                        .ok()
+                        .and_then(|mut t| {
+                            reader.read_exact(&mut t.buf.as_mut_slice()[..len]).ok()?;
+                            Some(t)
+                        })
+                        .map_or(failed, |t| Decoded::Io(Op::Write(t))),
+                }
+            }
+            VIRTIO_BLK_T_FLUSH if driver_features & VIRTIO_BLK_F_FLUSH == 0 => {
+                Decoded::Reply(VIRTIO_BLK_S_UNSUPP, 0)
+            }
+            VIRTIO_BLK_T_FLUSH if readonly => Decoded::Reply(VIRTIO_BLK_S_OK, 0),
+            VIRTIO_BLK_T_FLUSH => Decoded::Io(Op::Flush),
+            VIRTIO_BLK_T_GET_ID if data_len < DEVICE_ID_LEN => failed,
+            VIRTIO_BLK_T_GET_ID => {
+                let mut id = [0u8; DEVICE_ID_LEN];
+                id[..DEVICE_ID.len()].copy_from_slice(DEVICE_ID);
+                data.write_all(&id)
+                    .map_or(failed, |()| Decoded::Reply(VIRTIO_BLK_S_OK, id.len()))
+            }
+            _ => Decoded::Reply(VIRTIO_BLK_S_UNSUPP, 0),
+        };
+
+        match decoded {
+            Decoded::Reply(status, written) => {
+                self.report(head, epoch, status_byte, status, written);
+            }
+            Decoded::Io(op) => {
+                if let Op::Read(t) | Op::Write(t) = &op {
+                    self.inflight_bytes += t.len;
+                }
+                self.slots[slot] = Some(Request {
+                    head,
+                    epoch,
+                    op,
+                    data,
+                    status_byte,
+                });
+                self.dispatch(slot, false);
+            }
+        }
+    }
+
+    /// Queue the request in `slot` on io_uring. With `block` set, or when the ring cannot take
+    /// it, run it to completion with blocking syscalls instead.
+    fn dispatch(&mut self, slot: usize, block: bool) {
+        let Some(req) = self.slots[slot].as_mut() else {
+            return;
+        };
+        if !block && !self.ring_failed {
+            let entry = req.op.sqe(self.disk).user_data(slot as u64);
+            // SAFETY: the entry points into the request's bounce buffer, which stays allocated
+            // and untouched until the completion for this slot has been reaped.
+            let pushed =
+                |ring: &mut io_uring::IoUring| unsafe { ring.submission().push(&entry).is_ok() };
+            if self.disk.ring.as_mut().is_some_and(pushed) {
+                self.queued.push(slot);
+                return;
+            }
+        }
+        let status = match self.disk.run_blocking(&mut req.op) {
+            Ok(()) => VIRTIO_BLK_S_OK,
+            Err(_) => VIRTIO_BLK_S_IOERR,
+        };
+        self.finish(slot, status);
+    }
+
+    /// Hand queued entries to the kernel. When that fails, the requests still queued run with
+    /// blocking syscalls and io_uring is not submitted to again.
+    fn submit(&mut self) {
+        while !self.queued.is_empty() {
+            let res = match self.disk.ring.as_ref() {
+                Some(ring) => ring.submit(),
+                None => Err(std::io::Error::other("io_uring is gone")),
+            };
+            match res {
+                Ok(taken @ 1..) => {
+                    self.queued.drain(..taken.min(self.queued.len()));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                res => {
+                    eprintln!("kitsune: virtio-blk: disabling io_uring (submit: {res:?})");
+                    self.ring_failed = true;
+                    std::mem::take(&mut self.queued)
+                        .into_iter()
+                        .for_each(|slot| self.dispatch(slot, true));
+                }
+            }
+        }
+    }
+
+    /// Deliver the result of the request in `slot` to the guest.
+    fn finish(&mut self, slot: usize, status: u8) {
+        let Some(req) = self.slots[slot].take() else {
+            return;
+        };
+        let Request {
+            head,
+            epoch,
+            op,
+            mut data,
+            status_byte,
+        } = req;
+        let live = epoch == self.epoch;
+        let (status, written) = match op {
+            Op::Read(t) => {
+                self.inflight_bytes -= t.len;
+                let outcome = if !live || status != VIRTIO_BLK_S_OK {
+                    (status, 0)
+                } else if data.write_all(&t.buf.as_slice()[..t.len]).is_ok() {
+                    (VIRTIO_BLK_S_OK, t.len)
+                } else {
+                    (VIRTIO_BLK_S_IOERR, 0)
+                };
+                self.disk.pool.put(t.buf);
+                outcome
+            }
+            Op::Write(t) => {
+                self.inflight_bytes -= t.len;
+                self.disk.pool.put(t.buf);
+                (status, 0)
+            }
+            Op::Flush => (status, 0),
+        };
+        if live {
+            self.report(head, epoch, status_byte, status, written);
+        }
+    }
+
+    /// Write the status byte and queue the used-ring entry for publishing.
+    fn report(
+        &mut self,
+        head: u16,
+        epoch: u64,
+        mut status_byte: virtio_queue::Writer<'a>,
+        status: u8,
+        written: usize,
+    ) {
+        let len = match status_byte.write_all(&[status]) {
+            Ok(()) => written + 1,
+            Err(_) => 0,
+        };
+        self.used.push(Used {
+            head,
+            epoch,
+            len: u32::try_from(len).unwrap_or(u32::MAX),
+        });
+    }
+
+    /// Move finished requests to the used ring and interrupt the guest once for all of them.
+    fn publish(&mut self) -> crate::error::Result<()> {
+        if self.used.is_empty() {
+            return Ok(());
+        }
+        let mut t = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = t.mmio.reset_count();
+        let mut result = Ok(());
+        let mut published = false;
+        for used in self.used.drain(..).filter(|used| used.epoch == epoch) {
+            let added = t
+                .mmio
+                .queue_mut(QUEUE_REQUEST)
+                .ok_or_else(|| crate::error::Error::Block("missing request queue".into()))
+                .and_then(|queue| {
+                    queue
+                        .add_used(self.mem, used.head, used.len)
+                        .map_err(|e| crate::error::Error::Block(e.to_string()))
+                });
+            match added {
+                Ok(()) => published = true,
+                Err(e) if result.is_ok() => result = Err(e),
+                Err(_) => {}
+            }
+        }
+        if published {
+            t.mmio.signal_used_queue()?;
+        }
+        result
+    }
+
+    /// Wait for the requests the kernel still holds. Their buffers must stay allocated until the
+    /// kernel is done with them, so this runs before the worker gives the disk back.
+    fn drain(&mut self) {
+        while self.slots.iter().any(Option::is_some) {
+            let Some(ring) = self.disk.ring.as_mut() else {
+                break;
+            };
+            let mut fds = [libc::pollfd {
+                fd: ring.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: poll on the ring descriptor owned by the disk.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) };
+            let done: Vec<usize> = ring
+                .completion()
+                .map(|cqe| cqe.user_data() as usize)
+                .collect();
+            done.into_iter()
+                .filter_map(|slot| self.slots.get_mut(slot).and_then(Option::take))
+                .for_each(|req| match req.op {
+                    Op::Read(t) | Op::Write(t) => self.disk.pool.put(t.buf),
+                    Op::Flush => {}
+                });
+        }
+        self.inflight_bytes = 0;
+        if self.ring_failed {
+            self.disk.ring = None;
+        }
+    }
+}
+
 fn worker_loop(
     transport: std::sync::Arc<std::sync::Mutex<BlockTransport>>,
     mut disk: BlockDisk,
@@ -449,227 +1044,11 @@ fn worker_loop(
     mem: vm_memory::GuestMemoryMmap<()>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> WorkerOutcome {
-    let kick_fd = kick.as_raw_fd();
-    let mut result = Ok(());
-
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let mut fds = [libc::pollfd {
-            fd: kick_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        // SAFETY: poll on a valid eventfd owned for the worker lifetime.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, 50) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            result = Err(crate::error::Error::Block(format!("poll: {err}")));
-            break;
-        }
-
-        if fds[0].revents == 0 {
-            continue;
-        }
-        let _ = kick.read();
-
-        if let Err(e) = process_queue(&transport, &mut disk, &mem) {
-            eprintln!("kitsune: virtio-blk: {e}");
-        }
-    }
-
+    let result = Worker::new(&transport, &mem, &mut disk).run(&kick, &stop);
     WorkerOutcome { result, disk }
 }
 
-fn process_queue(
-    transport: &std::sync::Mutex<BlockTransport>,
-    disk: &mut BlockDisk,
-    mem: &vm_memory::GuestMemoryMmap<()>,
-) -> crate::error::Result<()> {
-    let mut used_any = false;
-    loop {
-        let popped = {
-            let mut t = transport.lock().unwrap_or_else(|e| e.into_inner());
-            if !t
-                .mmio
-                .queue(QUEUE_REQUEST)
-                .is_some_and(virtio_queue::QueueT::ready)
-            {
-                None
-            } else {
-                t.mmio
-                    .queue_mut(QUEUE_REQUEST)
-                    .and_then(|q| q.pop_descriptor_chain(mem))
-                    .map(|c| {
-                        let head = c.head_index();
-                        (
-                            head,
-                            c,
-                            t.capacity_sectors,
-                            t.readonly,
-                            t.mmio.driver_features(),
-                        )
-                    })
-            }
-        };
-        let Some((head, chain, capacity_sectors, readonly, driver_features)) = popped else {
-            break;
-        };
-
-        let written = handle_request(
-            disk,
-            capacity_sectors,
-            readonly,
-            driver_features,
-            mem,
-            chain,
-        )
-        .unwrap_or(1);
-
-        {
-            let mut t = transport.lock().unwrap_or_else(|e| e.into_inner());
-            t.mmio
-                .queue_mut(QUEUE_REQUEST)
-                .ok_or_else(|| crate::error::Error::Block("missing request queue".into()))?
-                .add_used(mem, head, written)
-                .map_err(|e| crate::error::Error::Block(e.to_string()))?;
-        }
-        used_any = true;
-    }
-
-    if used_any {
-        let mut t = transport.lock().unwrap_or_else(|e| e.into_inner());
-        t.mmio.signal_used_queue()?;
-    }
-    Ok(())
-}
-
-fn handle_request(
-    disk: &mut BlockDisk,
-    capacity_sectors: u64,
-    readonly: bool,
-    driver_features: u64,
-    mem: &vm_memory::GuestMemoryMmap<()>,
-    chain: virtio_queue::DescriptorChain<&vm_memory::GuestMemoryMmap<()>>,
-) -> Result<u32, BlockReqError> {
-    let mut reader =
-        virtio_queue::Reader::new(mem, chain.clone()).map_err(|_| BlockReqError::Chain)?;
-    let mut writer = virtio_queue::Writer::new(mem, chain).map_err(|_| BlockReqError::Chain)?;
-
-    let hdr: VirtioBlkReqHdr = reader.read_obj().map_err(|_| BlockReqError::Io)?;
-
-    match hdr.type_ {
-        VIRTIO_BLK_T_IN => {
-            let total = writer.available_bytes();
-            if total == 0 {
-                return Err(BlockReqError::Chain);
-            }
-            let data_len = total - 1;
-            let offset = hdr
-                .sector
-                .checked_mul(SECTOR_SIZE)
-                .ok_or(BlockReqError::Io)?;
-            let end = offset
-                .checked_add(data_len as u64)
-                .ok_or(BlockReqError::Io)?;
-            let mut status = VIRTIO_BLK_S_OK;
-            if end > capacity_sectors * SECTOR_SIZE {
-                status = VIRTIO_BLK_S_IOERR;
-                disk.zero_scratch(data_len).map_err(|_| BlockReqError::Io)?;
-            } else if disk.read_at(offset, data_len).is_err() {
-                let _ = disk.zero_scratch(data_len);
-                status = VIRTIO_BLK_S_IOERR;
-            }
-            let data = disk
-                .scratch
-                .as_slice(data_len)
-                .map_err(|_| BlockReqError::Io)?;
-            writer.write_all(data).map_err(|_| BlockReqError::Io)?;
-            writer.write_all(&[status]).map_err(|_| BlockReqError::Io)?;
-            Ok((data_len + 1) as u32)
-        }
-        VIRTIO_BLK_T_OUT => {
-            let data_len = reader.available_bytes();
-            {
-                let buf = disk
-                    .scratch
-                    .as_mut(data_len)
-                    .map_err(|_| BlockReqError::Io)?;
-                reader.read_exact(buf).map_err(|_| BlockReqError::Io)?;
-            }
-            let offset = hdr
-                .sector
-                .checked_mul(SECTOR_SIZE)
-                .ok_or(BlockReqError::Io)?;
-            let end = offset
-                .checked_add(data_len as u64)
-                .ok_or(BlockReqError::Io)?;
-
-            let readonly = readonly || (driver_features & VIRTIO_BLK_F_RO) != 0;
-            let out_of_range = end > capacity_sectors * SECTOR_SIZE;
-            let io_err = !readonly && !out_of_range && disk.write_at(offset, data_len).is_err();
-            let status = if readonly || out_of_range || io_err {
-                VIRTIO_BLK_S_IOERR
-            } else {
-                VIRTIO_BLK_S_OK
-            };
-            writer.write_all(&[status]).map_err(|_| BlockReqError::Io)?;
-            Ok(1)
-        }
-        VIRTIO_BLK_T_FLUSH => {
-            let status = if (driver_features & VIRTIO_BLK_F_FLUSH) == 0 {
-                VIRTIO_BLK_S_UNSUPP
-            } else if readonly {
-                VIRTIO_BLK_S_OK
-            } else if disk.flush_data().is_err() {
-                VIRTIO_BLK_S_IOERR
-            } else {
-                VIRTIO_BLK_S_OK
-            };
-            writer.write_all(&[status]).map_err(|_| BlockReqError::Io)?;
-            Ok(1)
-        }
-        VIRTIO_BLK_T_GET_ID => {
-            let mut id = [0u8; 20];
-            let name = b"kitsune-blk";
-            id[..name.len()].copy_from_slice(name);
-            let total = writer.available_bytes();
-            if total < 21 {
-                return Err(BlockReqError::Chain);
-            }
-            writer.write_all(&id).map_err(|_| BlockReqError::Io)?;
-            writer
-                .write_all(&[VIRTIO_BLK_S_OK])
-                .map_err(|_| BlockReqError::Io)?;
-            Ok(21)
-        }
-        _ => {
-            let total = writer.available_bytes();
-            if total == 0 {
-                return Err(BlockReqError::Unsupported);
-            }
-            if total > 1 {
-                disk.zero_scratch(total - 1)
-                    .map_err(|_| BlockReqError::Io)?;
-                let pad = disk
-                    .scratch
-                    .as_slice(total - 1)
-                    .map_err(|_| BlockReqError::Io)?;
-                let _ = writer.write_all(pad);
-            }
-            let _ = writer.write_all(&[VIRTIO_BLK_S_UNSUPP]);
-            Ok(total as u32)
-        }
-    }
-}
-
 impl BlockDisk {
-    fn zero_scratch(&mut self, len: usize) -> Result<(), String> {
-        self.scratch.as_mut(len)?.fill(0);
-        Ok(())
-    }
-
     fn prefer_direct(&self, offset: u64, len: usize) -> bool {
         self.use_direct
             && self.direct_file.is_some()
@@ -691,125 +1070,42 @@ impl BlockDisk {
         }
     }
 
-    /// Drop io_uring after draining completions so scratch is not shared with in-flight I/O.
-    fn disable_ring(&mut self, why: &str) {
-        if let Some(mut ring) = self.ring.take() {
-            drain_ring(&mut ring);
-            eprintln!("kitsune: virtio-blk: disabling io_uring ({why})");
-        }
+    /// Bounce-buffered transfer of `len` bytes at `offset`.
+    fn transfer(&mut self, offset: u64, len: usize) -> Result<Transfer, String> {
+        let direct = self.prefer_direct(offset, len);
+        self.pool.take(len).map(|buf| Transfer {
+            buf,
+            offset,
+            len,
+            done: 0,
+            direct,
+        })
     }
 
-    /// Read `len` bytes at `offset` into the scratch buffer.
-    fn read_at(&mut self, offset: u64, len: usize) -> std::io::Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        self.scratch.ensure(len).map_err(std::io::Error::other)?;
-        let mut prefer = self.prefer_direct(offset, len);
-        let ptr = self.scratch.ptr;
-        // SAFETY: ensure() guarantees `len` bytes at ptr; exclusive on this thread.
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-
+    /// Run what is left of `op` with blocking syscalls.
+    fn run_blocking(&mut self, op: &mut Op) -> std::io::Result<()> {
+        let (t, write) = match op {
+            // One sync covers both descriptors because they share the inode.
+            Op::Flush => return self.buffered_file.sync_data(),
+            Op::Read(t) => (t, false),
+            Op::Write(t) => (t, true),
+        };
         loop {
-            let fd = self.io_fd(prefer);
-            match self.read_at_fd(fd, buf, offset) {
-                Ok(()) => return Ok(()),
-                Err(e) if prefer && e.raw_os_error() == Some(libc::EINVAL) && self.use_direct => {
-                    self.disable_direct("read EINVAL on O_DIRECT fd");
-                    prefer = false;
-                    continue;
+            let fd = self.io_fd(t.direct);
+            let offset = t.offset + t.done as u64;
+            let chunk = &mut t.buf.as_mut_slice()[t.done..t.len];
+            let res = if write {
+                pwrite_all(fd, chunk, offset)
+            } else {
+                pread_all(fd, chunk, offset)
+            };
+            match res {
+                Err(e) if t.direct && e.raw_os_error() == Some(libc::EINVAL) => {
+                    self.disable_direct("EINVAL on the O_DIRECT descriptor");
+                    t.direct = false;
                 }
-                Err(e) => return Err(e),
+                res => return res,
             }
-        }
-    }
-
-    fn read_at_fd(&mut self, fd: libc::c_int, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        let ring_err = if let Some(ring) = self.ring.as_mut() {
-            match ring_read(ring, fd, buf, offset) {
-                Ok(()) => return Ok(()),
-                Err(e) => Some(e.to_string()),
-            }
-        } else {
-            None
-        };
-        if let Some(msg) = ring_err {
-            // Drop ring before any pread on the same buffer.
-            self.disable_ring(&msg);
-        }
-        pread_all(fd, buf, offset)
-    }
-
-    /// Write `len` bytes from the scratch buffer to `offset`.
-    fn write_at(&mut self, offset: u64, len: usize) -> std::io::Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        if len > self.scratch.cap {
-            return Err(std::io::Error::other("scratch buffer too small for write"));
-        }
-        let mut prefer = self.prefer_direct(offset, len);
-        let ptr = self.scratch.ptr;
-        // SAFETY: caller filled `len` bytes into scratch; exclusive on this thread.
-        let buf = unsafe { std::slice::from_raw_parts(ptr, len) };
-
-        loop {
-            let fd = self.io_fd(prefer);
-            match self.write_at_fd(fd, buf, offset) {
-                Ok(()) => return Ok(()),
-                Err(e) if prefer && e.raw_os_error() == Some(libc::EINVAL) && self.use_direct => {
-                    self.disable_direct("write EINVAL on O_DIRECT fd");
-                    prefer = false;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn write_at_fd(&mut self, fd: libc::c_int, buf: &[u8], offset: u64) -> std::io::Result<()> {
-        let ring_err = if let Some(ring) = self.ring.as_mut() {
-            match ring_write(ring, fd, buf, offset) {
-                Ok(()) => return Ok(()),
-                Err(e) => Some(e.to_string()),
-            }
-        } else {
-            None
-        };
-        if let Some(msg) = ring_err {
-            self.disable_ring(&msg);
-        }
-        pwrite_all(fd, buf, offset)
-    }
-
-    fn flush_data(&mut self) -> std::io::Result<()> {
-        // Flush both fds when direct is in use so dirty buffered pages are not left behind.
-        if self.use_direct
-            && let Some(f) = self.direct_file.as_ref()
-        {
-            self.fsync_fd(f.as_raw_fd())?;
-        }
-        self.fsync_fd(self.buffered_file.as_raw_fd())
-    }
-
-    fn fsync_fd(&mut self, fd: libc::c_int) -> std::io::Result<()> {
-        let ring_err = if let Some(ring) = self.ring.as_mut() {
-            match ring_fsync(ring, fd) {
-                Ok(()) => return Ok(()),
-                Err(e) => Some(e.to_string()),
-            }
-        } else {
-            None
-        };
-        if let Some(msg) = ring_err {
-            self.disable_ring(&msg);
-        }
-        // SAFETY: fdatasync on a valid open file descriptor.
-        let rc = unsafe { libc::fdatasync(fd) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
         }
     }
 }
@@ -875,137 +1171,6 @@ fn pwrite_all(fd: libc::c_int, buf: &[u8], offset: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn drain_ring(ring: &mut io_uring::IoUring) {
-    let _ = ring.submitter().submit();
-    while ring.completion().next().is_some() {}
-}
-
-fn ring_read(
-    ring: &mut io_uring::IoUring,
-    fd: libc::c_int,
-    buf: &mut [u8],
-    offset: u64,
-) -> std::io::Result<()> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        let chunk = &mut buf[done..];
-        let len = u32::try_from(chunk.len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "read too large"))?;
-        let entry = io_uring::opcode::Read::new(io_uring::types::Fd(fd), chunk.as_mut_ptr(), len)
-            .offset(offset + done as u64)
-            .build()
-            .user_data(RING_USER_READ);
-        // SAFETY: entry points at `chunk` which lives until completion is reaped.
-        unsafe {
-            ring.submission()
-                .push(&entry)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-        ring.submit_and_wait(1)?;
-        let cqe = ring
-            .completion()
-            .next()
-            .ok_or_else(|| std::io::Error::other("io_uring read: missing completion"))?;
-        if cqe.user_data() != RING_USER_READ {
-            return Err(std::io::Error::other("io_uring read: unexpected user_data"));
-        }
-        let res = cqe.result();
-        if res < 0 {
-            return Err(std::io::Error::from_raw_os_error(-res));
-        }
-        if res == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "io_uring read: EOF",
-            ));
-        }
-        done += res as usize;
-    }
-    Ok(())
-}
-
-fn ring_write(
-    ring: &mut io_uring::IoUring,
-    fd: libc::c_int,
-    buf: &[u8],
-    offset: u64,
-) -> std::io::Result<()> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        let chunk = &buf[done..];
-        let len = u32::try_from(chunk.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "write too large")
-        })?;
-        let entry = io_uring::opcode::Write::new(io_uring::types::Fd(fd), chunk.as_ptr(), len)
-            .offset(offset + done as u64)
-            .build()
-            .user_data(RING_USER_WRITE);
-        // SAFETY: entry points at `chunk` which lives until completion is reaped.
-        unsafe {
-            ring.submission()
-                .push(&entry)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-        ring.submit_and_wait(1)?;
-        let cqe = ring
-            .completion()
-            .next()
-            .ok_or_else(|| std::io::Error::other("io_uring write: missing completion"))?;
-        if cqe.user_data() != RING_USER_WRITE {
-            return Err(std::io::Error::other(
-                "io_uring write: unexpected user_data",
-            ));
-        }
-        let res = cqe.result();
-        if res < 0 {
-            return Err(std::io::Error::from_raw_os_error(-res));
-        }
-        if res == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "io_uring write: zero",
-            ));
-        }
-        done += res as usize;
-    }
-    Ok(())
-}
-
-fn ring_fsync(ring: &mut io_uring::IoUring, fd: libc::c_int) -> std::io::Result<()> {
-    let entry = io_uring::opcode::Fsync::new(io_uring::types::Fd(fd))
-        .flags(io_uring::types::FsyncFlags::DATASYNC)
-        .build()
-        .user_data(RING_USER_FSYNC);
-    // SAFETY: Only the fd is used.
-    unsafe {
-        ring.submission()
-            .push(&entry)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-    }
-    ring.submit_and_wait(1)?;
-    let cqe = ring
-        .completion()
-        .next()
-        .ok_or_else(|| std::io::Error::other("io_uring fsync: missing completion"))?;
-    if cqe.user_data() != RING_USER_FSYNC {
-        return Err(std::io::Error::other(
-            "io_uring fsync: unexpected user_data",
-        ));
-    }
-    let res = cqe.result();
-    if res < 0 {
-        Err(std::io::Error::from_raw_os_error(-res))
-    } else {
-        Ok(())
-    }
-}
-
-enum BlockReqError {
-    Io,
-    Chain,
-    Unsupported,
-}
-
 fn advertised_features(readonly: bool) -> u64 {
     let mut feats = super::virtio_mmio::VIRTIO_F_VERSION_1
         | VIRTIO_BLK_F_SIZE_MAX
@@ -1030,6 +1195,8 @@ fn config_space(capacity_sectors: u64) -> [u8; CONFIG_LEN] {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd as _;
+    use virtio_queue::QueueT as _;
+    use vm_memory::bytes::Bytes as _;
 
     #[test]
     fn features_include_flush_and_optional_ro() {
@@ -1061,16 +1228,6 @@ mod tests {
     }
 
     #[test]
-    fn aligned_buf_grows() {
-        let mut buf = super::AlignedBuf::new(4096).unwrap();
-        let s = buf.as_mut(100).unwrap();
-        s.fill(0xab);
-        let s2 = buf.as_mut(16 * 1024).unwrap();
-        assert_eq!(s2.len(), 16 * 1024);
-        assert_eq!(s2[0], 0xab);
-    }
-
-    #[test]
     fn pread_pwrite_roundtrip() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("kitsune-blk-test-{}.img", std::process::id()));
@@ -1099,31 +1256,427 @@ mod tests {
         assert!(super::to_off_t(1 << 30).is_ok());
     }
 
-    #[test]
-    fn io_uring_read_write_roundtrip() {
-        let mut ring = match io_uring::IoUring::new(8) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("kitsune-blk-iouring-{}.img", std::process::id()));
-        {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
+    const DESC_F_NEXT: u16 = 1;
+    const DESC_F_WRITE: u16 = 2;
+
+    /// Guest layout: the virtqueue, then a header, a status byte and a data area per request.
+    const DESC_TABLE_ADDR: u64 = 0x1000;
+    const AVAIL_RING_ADDR: u64 = 0x2000;
+    const USED_RING_ADDR: u64 = 0x3000;
+    const HDR_ADDR: u64 = 0x1_0000;
+    const STATUS_ADDR: u64 = 0x2_0000;
+    const DATA_ADDR: u64 = 0x10_0000;
+    const DATA_STRIDE: u64 = 0x1_0000;
+    const MEM_SIZE: usize = 16 * 1024 * 1024;
+    const DISK_SIZE: u64 = 8 * 1024 * 1024;
+    const BLOCK: usize = 4096;
+
+    /// Guest memory with a ready request queue, and a disk image for it.
+    struct Rig {
+        mem: vm_memory::GuestMemoryMmap<()>,
+        transport: std::sync::Mutex<super::BlockTransport>,
+        disk: super::BlockDisk,
+        path: std::path::PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str, readonly: bool, driver_features: u64) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("kitsune-blk-{name}-{}.img", std::process::id()));
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(DISK_SIZE)
                 .unwrap();
-            f.set_len(4096).unwrap();
-            let fd = f.as_raw_fd();
-            let data = [0x3cu8; 1024];
-            super::ring_write(&mut ring, fd, &data, 0).unwrap();
-            let mut got = [0u8; 1024];
-            super::ring_read(&mut ring, fd, &mut got, 0).unwrap();
-            assert_eq!(got, data);
-            super::ring_fsync(&mut ring, fd).unwrap();
+            let opened = super::open_disk_image(&path).unwrap();
+
+            let mem = vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(
+                vm_memory::GuestAddress(0),
+                MEM_SIZE,
+            )])
+            .unwrap();
+            let mut mmio = crate::devices::virtio_mmio::VirtioMmio::new(
+                super::VIRTIO_MMIO_BASE,
+                super::VIRTIO_ID_BLOCK,
+                super::advertised_features(readonly),
+                1,
+                super::QUEUE_MAX_SIZE,
+            )
+            .unwrap();
+            // DriverFeaturesSel selects the low word, DriverFeatures then sets it.
+            mmio.write(super::VIRTIO_MMIO_BASE + 0x24, &0u32.to_le_bytes(), &mem)
+                .unwrap();
+            mmio.write(
+                super::VIRTIO_MMIO_BASE + 0x20,
+                &(driver_features as u32).to_le_bytes(),
+                &mem,
+            )
+            .unwrap();
+            let queue = mmio.queue_mut(super::QUEUE_REQUEST).unwrap();
+            queue.set_size(super::QUEUE_MAX_SIZE);
+            queue.set_desc_table_address(Some(DESC_TABLE_ADDR as u32), Some(0));
+            queue.set_avail_ring_address(Some(AVAIL_RING_ADDR as u32), Some(0));
+            queue.set_used_ring_address(Some(USED_RING_ADDR as u32), Some(0));
+            queue.set_ready(true);
+
+            Self {
+                mem,
+                transport: std::sync::Mutex::new(super::BlockTransport {
+                    mmio,
+                    capacity_sectors: DISK_SIZE / super::SECTOR_SIZE,
+                    readonly,
+                }),
+                disk: super::BlockDisk {
+                    use_direct: opened.direct_file.is_some(),
+                    direct_file: opened.direct_file,
+                    buffered_file: opened.buffered_file,
+                    direct_align: opened.direct_align,
+                    pool: super::BufPool::default(),
+                    ring: super::open_ring(),
+                },
+                path,
+            }
         }
-        let _ = std::fs::remove_file(&path);
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn data_addr(index: u16) -> u64 {
+        DATA_ADDR + u64::from(index) * DATA_STRIDE
+    }
+
+    /// Make request `index` available: a header, an optional data descriptor `(addr, len)`, and
+    /// the status byte. Its chain starts at descriptor `3 * index`.
+    fn push(
+        mem: &vm_memory::GuestMemoryMmap<()>,
+        index: u16,
+        type_: u32,
+        sector: u64,
+        data: Option<(u64, u32)>,
+    ) {
+        let hdr_addr = HDR_ADDR + u64::from(index) * 16;
+        let status_addr = STATUS_ADDR + u64::from(index);
+        mem.write_obj(
+            super::VirtioBlkReqHdr {
+                type_,
+                ioprio: 0,
+                sector,
+            },
+            vm_memory::GuestAddress(hdr_addr),
+        )
+        .unwrap();
+        mem.write_obj(0xffu8, vm_memory::GuestAddress(status_addr))
+            .unwrap();
+
+        let head = index * 3;
+        let data_flags = if type_ == super::VIRTIO_BLK_T_OUT {
+            DESC_F_NEXT
+        } else {
+            DESC_F_NEXT | DESC_F_WRITE
+        };
+        [(hdr_addr, 16, DESC_F_NEXT)]
+            .into_iter()
+            .chain(data.map(|(addr, len)| (addr, len, data_flags)))
+            .chain([(status_addr, 1, DESC_F_WRITE)])
+            .zip(head..)
+            .for_each(|((addr, len, flags), at)| {
+                mem.write_obj(
+                    virtio_queue::desc::split::Descriptor::new(addr, len, flags, at + 1),
+                    vm_memory::GuestAddress(DESC_TABLE_ADDR + u64::from(at) * 16),
+                )
+                .unwrap();
+            });
+
+        let avail_idx: u16 = mem
+            .read_obj(vm_memory::GuestAddress(AVAIL_RING_ADDR + 2))
+            .unwrap();
+        mem.write_obj(
+            head,
+            vm_memory::GuestAddress(AVAIL_RING_ADDR + 4 + u64::from(avail_idx) * 2),
+        )
+        .unwrap();
+        mem.write_obj(avail_idx + 1, vm_memory::GuestAddress(AVAIL_RING_ADDR + 2))
+            .unwrap();
+    }
+
+    fn status(mem: &vm_memory::GuestMemoryMmap<()>, index: u16) -> u8 {
+        mem.read_obj(vm_memory::GuestAddress(STATUS_ADDR + u64::from(index)))
+            .unwrap()
+    }
+
+    fn used_idx(mem: &vm_memory::GuestMemoryMmap<()>) -> u16 {
+        mem.read_obj(vm_memory::GuestAddress(USED_RING_ADDR + 2))
+            .unwrap()
+    }
+
+    /// Used length reported for request `index`, if it has been published.
+    fn used_len(mem: &vm_memory::GuestMemoryMmap<()>, index: u16) -> Option<u32> {
+        (0..u64::from(used_idx(mem)))
+            .map(|n| {
+                let entry = USED_RING_ADDR + 4 + n * 8;
+                let id: u32 = mem.read_obj(vm_memory::GuestAddress(entry)).unwrap();
+                let len: u32 = mem.read_obj(vm_memory::GuestAddress(entry + 4)).unwrap();
+                (id, len)
+            })
+            .find(|&(id, _)| id == u32::from(index * 3))
+            .map(|(_, len)| len)
+    }
+
+    fn in_flight(worker: &super::Worker<'_>) -> usize {
+        worker.slots.iter().flatten().count()
+    }
+
+    /// Pump until no request is in flight.
+    fn settle(worker: &mut super::Worker<'_>) {
+        loop {
+            worker.pump().unwrap();
+            if in_flight(worker) == 0 {
+                break;
+            }
+            let ring = worker
+                .disk
+                .ring
+                .as_ref()
+                .expect("requests in flight without a ring");
+            let mut fds = [libc::pollfd {
+                fd: ring.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: poll on the ring descriptor owned by the disk.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, 10_000) };
+            assert!(rc > 0, "timed out waiting for io_uring completions");
+        }
+    }
+
+    /// Write a distinct block per request, then read every block back.
+    fn roundtrip(mut rig: Rig) {
+        const REQUESTS: u16 = 16;
+        let pattern = |index: u16| vec![index as u8 + 1; BLOCK];
+        let uses_ring = rig.disk.ring.is_some();
+        let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+
+        (0..REQUESTS).for_each(|i| {
+            rig.mem
+                .write_slice(&pattern(i), vm_memory::GuestAddress(data_addr(i)))
+                .unwrap();
+            push(
+                &rig.mem,
+                i,
+                super::VIRTIO_BLK_T_OUT,
+                u64::from(i) * 8,
+                Some((data_addr(i), BLOCK as u32)),
+            );
+        });
+        assert_eq!(worker.admit(), usize::from(REQUESTS));
+        if uses_ring {
+            assert_eq!(in_flight(&worker), usize::from(REQUESTS));
+        }
+        settle(&mut worker);
+        assert_eq!(used_idx(&rig.mem), REQUESTS);
+        (0..REQUESTS).for_each(|i| {
+            assert_eq!(status(&rig.mem, i), super::VIRTIO_BLK_S_OK);
+            assert_eq!(used_len(&rig.mem, i), Some(1));
+        });
+
+        let on_disk = std::fs::read(&rig.path).unwrap();
+        (0..REQUESTS).for_each(|i| {
+            let at = usize::from(i) * BLOCK;
+            assert_eq!(&on_disk[at..at + BLOCK], &pattern(i)[..]);
+        });
+
+        (0..REQUESTS).for_each(|i| {
+            let index = REQUESTS + i;
+            rig.mem
+                .write_slice(&[0u8; BLOCK], vm_memory::GuestAddress(data_addr(index)))
+                .unwrap();
+            push(
+                &rig.mem,
+                index,
+                super::VIRTIO_BLK_T_IN,
+                u64::from(i) * 8,
+                Some((data_addr(index), BLOCK as u32)),
+            );
+        });
+        settle(&mut worker);
+        assert_eq!(used_idx(&rig.mem), 2 * REQUESTS);
+        (0..REQUESTS).for_each(|i| {
+            let index = REQUESTS + i;
+            let mut got = vec![0u8; BLOCK];
+            rig.mem
+                .read_slice(&mut got, vm_memory::GuestAddress(data_addr(index)))
+                .unwrap();
+            assert_eq!(got, pattern(i));
+            assert_eq!(status(&rig.mem, index), super::VIRTIO_BLK_S_OK);
+            assert_eq!(used_len(&rig.mem, index), Some(BLOCK as u32 + 1));
+        });
+    }
+
+    #[test]
+    fn requests_are_in_flight_together_and_roundtrip() {
+        roundtrip(Rig::new("roundtrip", false, 0));
+    }
+
+    #[test]
+    fn requests_roundtrip_without_io_uring() {
+        let mut rig = Rig::new("blocking", false, 0);
+        rig.disk.ring = None;
+        roundtrip(rig);
+    }
+
+    #[test]
+    fn admission_waits_for_the_bounce_budget() {
+        const LEN: u32 = 4 * 1024 * 1024;
+        let mut rig = Rig::new("budget", false, 0);
+        let uses_ring = rig.disk.ring.is_some();
+        let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+        (0..3).for_each(|i| {
+            push(
+                &rig.mem,
+                i,
+                super::VIRTIO_BLK_T_IN,
+                0,
+                Some((DATA_ADDR, LEN)),
+            );
+        });
+        // Two requests fill the budget. The third starts once one of them has finished.
+        if uses_ring {
+            assert_eq!(worker.admit(), 2);
+            assert_eq!(in_flight(&worker), 2);
+        }
+        settle(&mut worker);
+        assert_eq!(used_idx(&rig.mem), 3);
+        (0..3).for_each(|i| assert_eq!(status(&rig.mem, i), super::VIRTIO_BLK_S_OK));
+    }
+
+    #[test]
+    fn reset_drops_requests_popped_before_it() {
+        const REQUESTS: u16 = 4;
+        let mut rig = Rig::new("reset", false, 0);
+        let uses_ring = rig.disk.ring.is_some();
+        let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+        (0..REQUESTS).for_each(|i| {
+            rig.mem
+                .write_slice(&[0xeeu8; BLOCK], vm_memory::GuestAddress(data_addr(i)))
+                .unwrap();
+            push(
+                &rig.mem,
+                i,
+                super::VIRTIO_BLK_T_IN,
+                u64::from(i) * 8,
+                Some((data_addr(i), BLOCK as u32)),
+            );
+        });
+        assert_eq!(worker.admit(), usize::from(REQUESTS));
+        worker.submit();
+        rig.transport.lock().unwrap().mmio.reset();
+        settle(&mut worker);
+
+        assert_eq!(used_idx(&rig.mem), 0);
+        // Without a ring the reads finished before the reset and already reached the guest.
+        if uses_ring {
+            (0..REQUESTS).for_each(|i| {
+                let mut got = vec![0u8; BLOCK];
+                rig.mem
+                    .read_slice(&mut got, vm_memory::GuestAddress(data_addr(i)))
+                    .unwrap();
+                assert_eq!(got, vec![0xeeu8; BLOCK]);
+                assert_eq!(status(&rig.mem, i), 0xff);
+            });
+        }
+    }
+
+    #[test]
+    fn requests_without_host_io_are_answered() {
+        let mut rig = Rig::new("replies", false, 0);
+        let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+        let past_end = DISK_SIZE / super::SECTOR_SIZE;
+        push(
+            &rig.mem,
+            0,
+            super::VIRTIO_BLK_T_IN,
+            past_end,
+            Some((data_addr(0), BLOCK as u32)),
+        );
+        push(&rig.mem, 1, 0x7fff, 0, None);
+        push(
+            &rig.mem,
+            2,
+            super::VIRTIO_BLK_T_GET_ID,
+            0,
+            Some((data_addr(2), super::DEVICE_ID_LEN as u32)),
+        );
+        // FLUSH was not negotiated.
+        push(&rig.mem, 3, super::VIRTIO_BLK_T_FLUSH, 0, None);
+        settle(&mut worker);
+
+        assert_eq!(used_idx(&rig.mem), 4);
+        assert_eq!(status(&rig.mem, 0), super::VIRTIO_BLK_S_IOERR);
+        assert_eq!(used_len(&rig.mem, 0), Some(1));
+        assert_eq!(status(&rig.mem, 1), super::VIRTIO_BLK_S_UNSUPP);
+        assert_eq!(status(&rig.mem, 2), super::VIRTIO_BLK_S_OK);
+        assert_eq!(used_len(&rig.mem, 2), Some(super::DEVICE_ID_LEN as u32 + 1));
+        let mut id = [0xffu8; super::DEVICE_ID_LEN];
+        rig.mem
+            .read_slice(&mut id, vm_memory::GuestAddress(data_addr(2)))
+            .unwrap();
+        assert_eq!(&id[..super::DEVICE_ID.len()], super::DEVICE_ID);
+        assert!(id[super::DEVICE_ID.len()..].iter().all(|&b| b == 0));
+        assert_eq!(status(&rig.mem, 3), super::VIRTIO_BLK_S_UNSUPP);
+    }
+
+    #[test]
+    fn flush_and_write_follow_the_readonly_flag() {
+        let features = super::VIRTIO_BLK_F_FLUSH;
+        let run = |name: &str, readonly: bool| {
+            let mut rig = Rig::new(name, readonly, features);
+            let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+            push(
+                &rig.mem,
+                0,
+                super::VIRTIO_BLK_T_OUT,
+                0,
+                Some((data_addr(0), BLOCK as u32)),
+            );
+            push(&rig.mem, 1, super::VIRTIO_BLK_T_FLUSH, 0, None);
+            settle(&mut worker);
+            assert_eq!(used_idx(&rig.mem), 2);
+            (status(&rig.mem, 0), status(&rig.mem, 1))
+        };
+        assert_eq!(
+            run("flush-rw", false),
+            (super::VIRTIO_BLK_S_OK, super::VIRTIO_BLK_S_OK)
+        );
+        assert_eq!(
+            run("flush-ro", true),
+            (super::VIRTIO_BLK_S_IOERR, super::VIRTIO_BLK_S_OK)
+        );
+    }
+
+    #[test]
+    fn buf_pool_reuses_buffers_up_to_its_cap() {
+        let mut pool = super::BufPool::default();
+        let small = pool.take(100).unwrap();
+        assert_eq!(small.cap, super::IO_ALIGN);
+        let ptr = small.ptr;
+        pool.put(small);
+        assert_eq!(pool.take(super::IO_ALIGN).unwrap().ptr, ptr);
+        assert_eq!(pool.bytes, 0);
+
+        // A buffer too small for the request is replaced, not grown.
+        pool.put(super::AlignedBuf::new(super::IO_ALIGN).unwrap());
+        assert_eq!(
+            pool.take(3 * super::IO_ALIGN).unwrap().cap,
+            3 * super::IO_ALIGN
+        );
+
+        (0..3).for_each(|_| {
+            pool.put(super::AlignedBuf::new(super::POOL_RETAIN_MAX / 2).unwrap());
+        });
+        assert_eq!(pool.free.len(), 2);
+        assert_eq!(pool.bytes, super::POOL_RETAIN_MAX);
     }
 }
