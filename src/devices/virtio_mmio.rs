@@ -54,6 +54,8 @@ pub struct VirtioMmio {
     driver_features: u64,
     queue_sel: u32,
     interrupt_status: u32,
+    /// Number of device resets so far.
+    reset_count: u64,
     irq_fd: vmm_sys_util::eventfd::EventFd,
     /// Signaled by KVM ioeventfd on `QueueNotify` writes (and software kicks).
     notify_fd: vmm_sys_util::eventfd::EventFd,
@@ -98,6 +100,7 @@ impl VirtioMmio {
             driver_features: 0,
             queue_sel: 0,
             interrupt_status: 0,
+            reset_count: 0,
             irq_fd,
             notify_fd,
             queues,
@@ -126,6 +129,12 @@ impl VirtioMmio {
 
     pub fn driver_features(&self) -> u64 {
         self.driver_features
+    }
+
+    /// Number of device resets so far. A chain popped under an earlier count belongs to a queue
+    /// the driver has since torn down and must not be completed.
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count
     }
 
     pub fn queue(&self, index: u32) -> Option<&virtio_queue::Queue> {
@@ -177,6 +186,7 @@ impl VirtioMmio {
         self.driver_features = 0;
         self.queue_sel = 0;
         self.interrupt_status = 0;
+        self.reset_count += 1;
         for q in &mut self.queues {
             q.reset();
         }
