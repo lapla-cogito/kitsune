@@ -41,6 +41,12 @@ impl super::virtio_dev::VirtioState for VsockState {
         dest[..n].copy_from_slice(&bytes[..n]);
         bytes.len()
     }
+
+    fn reset(&mut self) {
+        self.mux.kill_connections();
+        self.queues_ready = false;
+        self.need_reset_event = false;
+    }
 }
 
 pub struct VirtioVsock {
@@ -168,6 +174,10 @@ impl super::mmio_device::MmioDevice for VirtioVsock {
 
     fn stop(&self) -> crate::error::Result<()> {
         self.stop_worker()
+    }
+
+    fn reset(&self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()> {
+        self.dev.reset(vm, Self::IRQ)
     }
 }
 
@@ -409,4 +419,41 @@ fn add_used(
         .ok_or_else(|| crate::error::Error::Vsock("missing virtqueue".into()))?
         .add_used(mem, head, len)
         .map_err(|err| crate::error::Error::Vsock(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::devices::virtio_dev::VirtioState as _;
+    use std::io::Read as _;
+
+    #[test]
+    fn reset_drops_host_connections_without_announcing_a_transport_reset() {
+        let path = std::env::temp_dir().join(format!("kitsune-vsock-{}.sock", std::process::id()));
+        let mut state = super::VsockState {
+            mmio: crate::devices::virtio_mmio::VirtioMmio::new(
+                super::VIRTIO_VSOCK_MMIO_BASE,
+                super::VIRTIO_ID_VSOCK,
+                crate::devices::virtio_mmio::VIRTIO_F_VERSION_1 | super::VIRTIO_VSOCK_F_STREAM,
+                3,
+                super::QUEUE_MAX_SIZE,
+            )
+            .unwrap(),
+            mux: crate::devices::vsock_mux::Mux::bind(3, &path).unwrap(),
+            queues_ready: true,
+            need_reset_event: true,
+        };
+        let mut host = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let (listener, _) = state.mux.interests()[0];
+        state.mux.on_fd(listener, libc::POLLIN);
+        assert_eq!(state.mux.interests().len(), 2);
+
+        state.reset();
+
+        assert_eq!(state.mux.interests().len(), 1);
+        assert!(!state.queues_ready);
+        assert!(!state.need_reset_event);
+        host.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(host.read(&mut [0u8; 8]).unwrap(), 0);
+    }
 }

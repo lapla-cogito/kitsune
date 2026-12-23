@@ -53,6 +53,10 @@ enum Command {
         )]
         cpus: u8,
 
+        /// Exit when the guest resets the machine instead of booting it again
+        #[arg(long)]
+        no_reboot: bool,
+
         /// Guest-physical load address (flat binary only)
         #[arg(long, default_value_t = 0)]
         load_addr: u64,
@@ -83,6 +87,7 @@ fn run(cli: Cli) -> kitsune::Result<()> {
             flat_binary,
             memory,
             cpus,
+            no_reboot,
             load_addr,
             entry,
         } => {
@@ -105,6 +110,11 @@ fn run(cli: Cli) -> kitsune::Result<()> {
             let config = kitsune::VmmConfig {
                 mem_size: (memory as usize) * 1024 * 1024,
                 num_vcpus: cpus,
+                on_reset: if no_reboot {
+                    kitsune::OnReset::Exit
+                } else {
+                    kitsune::OnReset::Reboot
+                },
             };
             let mut vmm = kitsune::Vmm::new(&config)?;
 

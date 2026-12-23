@@ -98,6 +98,22 @@ impl SerialConsole {
         })
     }
 
+    /// Return the UART to its power-on state and raise its interrupt through `vm`.
+    ///
+    /// The host side of the console is left as it is.
+    pub fn reset(&mut self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()> {
+        self.inner = vm_superio::Serial::new(
+            IrqfdTrigger {
+                fd: std::sync::Arc::clone(&self.irq_fd),
+            },
+            std::io::stdout(),
+        );
+        self.dsr_probe = DsrProbe::Idle;
+        self.pending_rx.clear();
+        vm.register_irqfd(self.irq_fd.as_ref(), SERIAL_IRQ)
+            .map_err(crate::error::Error::KvmIoctl)
+    }
+
     /// Clone of the RX-space eventfd for the stdin worker.
     pub fn rx_space_fd(&self) -> crate::error::Result<vmm_sys_util::eventfd::EventFd> {
         self.rx_space_fd

@@ -1,12 +1,14 @@
 //! Legacy I/O used for guest reboot and poweroff.
 
-/// Guest request that should end the VMM run loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Guest request that stops the vCPUs.
+///
+/// Ordered so that the greater of two requests is the one to honour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PowerAction {
     None,
-    /// Guest requested a platform reset (treat as clean VMM exit).
+    /// Guest requested a platform reset.
     Reset,
-    /// Guest requested soft-off (ACPI S5). Clean VMM exit.
+    /// Guest requested soft-off (ACPI S5).
     Shutdown,
 }
 

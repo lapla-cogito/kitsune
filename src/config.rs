@@ -4,6 +4,16 @@ pub const MAX_VCPUS: u8 = 32;
 /// Maximum guest memory size in MiB (see `crate::memory::MAX_GUEST_MEM_SIZE`).
 pub const MAX_MEMORY_MIB: u32 = crate::memory::MAX_MEMORY_MIB;
 
+/// What the VMM does when the guest resets the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnReset {
+    /// Power-cycle the machine and boot it again.
+    #[default]
+    Reboot,
+    /// Stop running, as if the guest had powered off.
+    Exit,
+}
+
 /// Configuration for a virtual machine.
 #[derive(Debug, Clone)]
 pub struct VmmConfig {
@@ -14,6 +24,8 @@ pub struct VmmConfig {
     pub mem_size: usize,
     /// Number of virtual CPUs (1 ..= [`MAX_VCPUS`]).
     pub num_vcpus: u8,
+    /// Reaction to a guest reset.
+    pub on_reset: OnReset,
 }
 
 impl Default for VmmConfig {
@@ -21,6 +33,7 @@ impl Default for VmmConfig {
         Self {
             mem_size: 256 * 1024 * 1024,
             num_vcpus: 1,
+            on_reset: OnReset::default(),
         }
     }
 }

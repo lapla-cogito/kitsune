@@ -8,18 +8,77 @@ const DEBUG_EXIT_IOPORT: u16 = 0x501;
 /// Signal used to force `KVM_RUN` to return `EINTR` on vCPU threads (stop / join).
 const VCPU_KICK_SIGNUM: libc::c_int = libc::SIGUSR2;
 
-/// Virtual machine monitor instance.
+/// What a power cycle boots.
+#[derive(Debug, Clone)]
+enum Boot {
+    FlatBinary {
+        image: Vec<u8>,
+        load_addr: u64,
+        entry: u64,
+    },
+    Linux {
+        kernel: std::path::PathBuf,
+        initrd: Option<std::path::PathBuf>,
+        cmdline: String,
+    },
+}
+
+/// The KVM half of the machine: a VM, its memory, and its vCPUs.
 ///
-/// Field order is intentional: `guest_mem` must outlive `vm`/`vcpus` so KVM
-/// memslots are not left pointing at unmapped host pages on drop.
-pub struct Vmm {
-    _kvm: kvm_ioctls::Kvm,
-    guest_mem: vm_memory::GuestMemoryMmap<()>,
-    vm: kvm_ioctls::VmFd,
+/// A reset replaces all three, which returns the state KVM keeps for the guest (registers,
+/// interrupt controllers, timers, paravirtual clocks) to its power-on values.
+///
+/// Fields drop in declaration order, so the memory outlives the VM and the vCPUs that map it.
+struct Machine {
     vcpus: Vec<kvm_ioctls::VcpuFd>,
+    vm: kvm_ioctls::VmFd,
+    guest_mem: vm_memory::GuestMemoryMmap<()>,
+}
+
+impl Machine {
+    /// Create a VM with guest memory, IRQ chip, PIT, and `config.num_vcpus` vCPUs.
+    fn new(kvm: &kvm_ioctls::Kvm, config: &crate::config::VmmConfig) -> crate::error::Result<Self> {
+        let vm = kvm.create_vm().map_err(crate::error::Error::KvmIoctl)?;
+        vm.set_tss_address(crate::boot::KVM_TSS_ADDRESS)
+            .map_err(crate::error::Error::KvmIoctl)?;
+        vm.create_irq_chip()
+            .map_err(crate::error::Error::KvmIoctl)?;
+        let pit_config = kvm_bindings::kvm_pit_config {
+            flags: kvm_bindings::KVM_PIT_SPEAKER_DUMMY,
+            ..Default::default()
+        };
+        vm.create_pit2(pit_config)
+            .map_err(crate::error::Error::KvmIoctl)?;
+
+        let guest_mem = crate::memory::create_guest_memory(&vm, config.mem_size)?;
+
+        let vcpus = (0..config.num_vcpus)
+            .map(|id| {
+                let vcpu = vm
+                    .create_vcpu(u64::from(id))
+                    .map_err(crate::error::Error::KvmIoctl)?;
+                crate::vcpu::setup_cpuid(kvm, &vcpu, id, config.num_vcpus)?;
+                Ok(vcpu)
+            })
+            .collect::<crate::error::Result<_>>()?;
+
+        Ok(Self {
+            vcpus,
+            vm,
+            guest_mem,
+        })
+    }
+}
+
+/// Virtual machine monitor instance.
+pub struct Vmm {
+    kvm: kvm_ioctls::Kvm,
+    config: crate::config::VmmConfig,
+    machine: Machine,
     pio: crate::devices::PioBus,
     mmio_devices: Vec<std::sync::Arc<dyn crate::devices::MmioDevice>>,
-    num_vcpus: u8,
+    /// Loaded again after every reset.
+    boot: Option<Boot>,
     /// When true, `VcpuExit::Hlt` ends `run()`.
     exit_on_hlt: bool,
     /// When true, HLT/PAUSE/MWAIT are handled in-kernel (no userspace exit).
@@ -45,39 +104,16 @@ impl Vmm {
             });
         }
 
-        let vm = kvm.create_vm().map_err(crate::error::Error::KvmIoctl)?;
-        vm.set_tss_address(crate::boot::KVM_TSS_ADDRESS)
-            .map_err(crate::error::Error::KvmIoctl)?;
-        vm.create_irq_chip()
-            .map_err(crate::error::Error::KvmIoctl)?;
-        let pit_config = kvm_bindings::kvm_pit_config {
-            flags: kvm_bindings::KVM_PIT_SPEAKER_DUMMY,
-            ..Default::default()
-        };
-        vm.create_pit2(pit_config)
-            .map_err(crate::error::Error::KvmIoctl)?;
-
-        let guest_mem = crate::memory::create_guest_memory(&vm, config.mem_size)?;
-
-        let mut vcpus = Vec::with_capacity(usize::from(config.num_vcpus));
-        for id in 0..config.num_vcpus {
-            let vcpu = vm
-                .create_vcpu(u64::from(id))
-                .map_err(crate::error::Error::KvmIoctl)?;
-            crate::vcpu::setup_cpuid(&kvm, &vcpu, id, config.num_vcpus)?;
-            vcpus.push(vcpu);
-        }
-
-        let pio = crate::devices::PioBus::new(&vm)?;
+        let machine = Machine::new(&kvm, config)?;
+        let pio = crate::devices::PioBus::new(&machine.vm)?;
 
         Ok(Self {
-            _kvm: kvm,
-            guest_mem,
-            vm,
-            vcpus,
+            kvm,
+            config: config.clone(),
+            machine,
             pio,
             mmio_devices: Vec::new(),
-            num_vcpus: config.num_vcpus,
+            boot: None,
             exit_on_hlt: true,
             idle_exits_disabled: false,
         })
@@ -127,7 +163,8 @@ impl Vmm {
         }
         self.mmio_devices
             .push(std::sync::Arc::new(crate::devices::VirtioBlock::new(
-                path, &self.vm,
+                path,
+                &self.machine.vm,
             )?));
         Ok(())
     }
@@ -145,7 +182,8 @@ impl Vmm {
         }
         self.mmio_devices
             .push(std::sync::Arc::new(crate::devices::VirtioNet::new(
-                tap_ifname, &self.vm,
+                tap_ifname,
+                &self.machine.vm,
             )?));
         Ok(())
     }
@@ -167,7 +205,9 @@ impl Vmm {
         }
         self.mmio_devices
             .push(std::sync::Arc::new(crate::devices::VirtioVsock::new(
-                guest_cid, uds_path, &self.vm,
+                guest_cid,
+                uds_path,
+                &self.machine.vm,
             )?));
         Ok(())
     }
@@ -179,65 +219,134 @@ impl Vmm {
         load_addr: u64,
         entry: u64,
     ) -> crate::error::Result<()> {
-        if self.num_vcpus != 1 {
-            return Err(crate::error::Error::FlatBinaryMultiVcpu);
-        }
-        if !self
-            .guest_mem
-            .check_range(vm_memory::GuestAddress(load_addr), image.len())
-        {
-            return Err(crate::error::Error::ImageDoesNotFit {
-                load_addr,
-                len: image.len(),
-            });
-        }
-
-        self.guest_mem
-            .write_slice(image, vm_memory::GuestAddress(load_addr))
-            .map_err(|e| crate::error::Error::MemoryAccess(e.to_string()))?;
-
-        crate::vcpu::setup_real_mode(&self.vcpus[0], entry)?;
-        self.exit_on_hlt = true;
-        self.idle_exits_disabled = false;
-        Ok(())
+        self.boot = Some(Boot::FlatBinary {
+            image: image.to_vec(),
+            load_addr,
+            entry,
+        });
+        self.load()
     }
 
     /// Load a Linux kernel (ELF or bzImage), optional initrd, and cmdline.
+    ///
+    /// The files are read again each time the guest resets the machine.
     pub fn load_kernel(
         &mut self,
         config: &crate::boot::KernelBootConfig<'_>,
     ) -> crate::error::Result<()> {
-        let virtio: Vec<_> = self.mmio_devices.iter().map(|dev| dev.acpi()).collect();
-        let rsdp = crate::acpi::install_tables(&self.guest_mem, &virtio, self.num_vcpus)?;
+        self.boot = Some(Boot::Linux {
+            kernel: config.kernel.to_path_buf(),
+            initrd: config.initrd.map(std::path::Path::to_path_buf),
+            cmdline: config.cmdline.to_owned(),
+        });
+        self.load()
+    }
 
-        let entry = crate::boot::load_linux(&self.guest_mem, config, rsdp)?;
+    /// Write the boot image into guest memory and point the vCPUs at it.
+    fn load(&mut self) -> crate::error::Result<()> {
+        let Machine {
+            vcpus,
+            vm,
+            guest_mem,
+        } = &self.machine;
 
-        match entry {
-            crate::boot::KernelEntry::Linux64 { rip } => {
-                crate::vcpu::setup_long_mode(&self.vcpus[0], &self.guest_mem, rip)?;
+        match &self.boot {
+            None => {}
+            Some(Boot::FlatBinary {
+                image,
+                load_addr,
+                entry,
+            }) => {
+                if self.config.num_vcpus != 1 {
+                    return Err(crate::error::Error::FlatBinaryMultiVcpu);
+                }
+                if !guest_mem.check_range(vm_memory::GuestAddress(*load_addr), image.len()) {
+                    return Err(crate::error::Error::ImageDoesNotFit {
+                        load_addr: *load_addr,
+                        len: image.len(),
+                    });
+                }
+
+                guest_mem
+                    .write_slice(image, vm_memory::GuestAddress(*load_addr))
+                    .map_err(|e| crate::error::Error::MemoryAccess(e.to_string()))?;
+
+                crate::vcpu::setup_real_mode(&vcpus[0], *entry)?;
+                self.exit_on_hlt = true;
+                self.idle_exits_disabled = false;
             }
-            crate::boot::KernelEntry::Pvh { rip, start_info } => {
-                crate::vcpu::setup_pvh(&self.vcpus[0], &self.guest_mem, rip, start_info)?;
+            Some(Boot::Linux {
+                kernel,
+                initrd,
+                cmdline,
+            }) => {
+                let virtio: Vec<_> = self.mmio_devices.iter().map(|dev| dev.acpi()).collect();
+                let rsdp = crate::acpi::install_tables(guest_mem, &virtio, self.config.num_vcpus)?;
+
+                let entry = crate::boot::load_linux(
+                    guest_mem,
+                    &crate::boot::KernelBootConfig {
+                        kernel,
+                        initrd: initrd.as_deref(),
+                        cmdline,
+                    },
+                    rsdp,
+                )?;
+
+                match entry {
+                    crate::boot::KernelEntry::Linux64 { rip } => {
+                        crate::vcpu::setup_long_mode(&vcpus[0], guest_mem, rip)?;
+                    }
+                    crate::boot::KernelEntry::Pvh { rip, start_info } => {
+                        crate::vcpu::setup_pvh(&vcpus[0], guest_mem, rip, start_info)?;
+                    }
+                }
+
+                // APs wait for INIT/SIPI from the BSP (handled by the in-kernel irqchip).
+                for ap in vcpus.iter().skip(1) {
+                    let mp = kvm_bindings::kvm_mp_state {
+                        mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
+                    };
+                    ap.set_mp_state(mp).map_err(crate::error::Error::KvmIoctl)?;
+                }
+
+                self.idle_exits_disabled = Self::try_disable_idle_exits(vm);
+                self.exit_on_hlt = false;
             }
         }
-
-        // APs wait for INIT/SIPI from the BSP (handled by the in-kernel irqchip).
-        for ap in self.vcpus.iter().skip(1) {
-            let mp = kvm_bindings::kvm_mp_state {
-                mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
-            };
-            ap.set_mp_state(mp).map_err(crate::error::Error::KvmIoctl)?;
-        }
-
-        self.idle_exits_disabled = Self::try_disable_idle_exits(&self.vm);
-        self.exit_on_hlt = false;
         Ok(())
     }
 
-    /// Run all vCPUs until the guest shuts down.
+    /// Run the machine until the guest shuts it down.
+    ///
+    /// When the guest resets the machine, it is power-cycled and booted again, unless the
+    /// configuration asks to stop on reset.
     pub fn run(&mut self) -> crate::error::Result<()> {
         let _kick_handler = VcpuKickHandlerGuard::install()?;
 
+        loop {
+            let action = self.run_until_stopped()?;
+            if action != crate::devices::PowerAction::Reset
+                || self.config.on_reset == crate::config::OnReset::Exit
+            {
+                return Ok(());
+            }
+            self.reset()?;
+        }
+    }
+
+    /// Power-cycle the machine. The state KVM keeps starts over in a new VM, the devices return
+    /// to their power-on state, and the boot image is loaded again.
+    fn reset(&mut self) -> crate::error::Result<()> {
+        self.machine = Machine::new(&self.kvm, &self.config)?;
+        let vm = &self.machine.vm;
+        self.pio.reset(vm)?;
+        self.mmio_devices.iter().try_for_each(|dev| dev.reset(vm))?;
+        self.load()
+    }
+
+    /// Run all vCPUs until one of them stops the machine. Returns what the guest asked for.
+    fn run_until_stopped(&mut self) -> crate::error::Result<crate::devices::PowerAction> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kick = std::sync::Arc::new(VcpuKickRegistry::new());
         let pio = self.pio.clone();
@@ -245,18 +354,18 @@ impl Vmm {
 
         let mmio_devices = self.mmio_devices.clone();
         for (started, dev) in mmio_devices.iter().enumerate() {
-            if let Err(e) = dev.start(self.guest_mem.clone()) {
+            if let Err(e) = dev.start(self.machine.guest_mem.clone()) {
                 for running in mmio_devices.iter().take(started) {
                     let _ = running.stop();
                 }
                 return Err(e);
             }
         }
-        let mem = self.guest_mem.clone();
+        let mem = self.machine.guest_mem.clone();
         let exit_on_hlt = self.exit_on_hlt;
         let idle_exits_disabled = self.idle_exits_disabled;
 
-        let mut vcpus = std::mem::take(&mut self.vcpus);
+        let mut vcpus = std::mem::take(&mut self.machine.vcpus);
         let bsp = vcpus.remove(0);
 
         let mut handles = Vec::with_capacity(vcpus.len());
@@ -280,7 +389,7 @@ impl Vmm {
             );
         }
 
-        let bsp_result = run_vcpu_loop(
+        let bsp_outcome = run_vcpu_loop(
             bsp,
             VcpuRunCtx {
                 id: 0,
@@ -297,42 +406,24 @@ impl Vmm {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         kick.kick_all();
 
-        let mut first_err = bsp_result.err();
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(crate::error::Error::VcpuThread(
-                            "vCPU thread panicked".into(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        if let Err(e) = stdin_worker.stop()
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-        for dev in &mmio_devices {
-            if let Err(e) = dev.stop()
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        let none = |()| crate::devices::PowerAction::None;
+        // Every thread is joined and every device stopped before the first error is returned.
+        let outcomes: Vec<_> = std::iter::once(bsp_outcome)
+            .chain(handles.into_iter().map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(crate::error::Error::VcpuThread(
+                        "vCPU thread panicked".into(),
+                    ))
+                })
+            }))
+            .chain(std::iter::once_with(|| stdin_worker.stop().map(none)))
+            .chain(mmio_devices.iter().map(|dev| dev.stop().map(none)))
+            .collect();
+        outcomes
+            .into_iter()
+            .try_fold(crate::devices::PowerAction::None, |action, outcome| {
+                outcome.map(|next| action.max(next))
+            })
     }
 }
 
@@ -347,7 +438,12 @@ struct VcpuRunCtx {
     mem: vm_memory::GuestMemoryMmap<()>,
 }
 
-fn run_vcpu_loop(mut vcpu: kvm_ioctls::VcpuFd, ctx: VcpuRunCtx) -> crate::error::Result<()> {
+/// Run one vCPU until the machine stops. Returns the request this vCPU stopped it for, or
+/// [`crate::devices::PowerAction::None`] when another vCPU did.
+fn run_vcpu_loop(
+    mut vcpu: kvm_ioctls::VcpuFd,
+    ctx: VcpuRunCtx,
+) -> crate::error::Result<crate::devices::PowerAction> {
     let _registration = ctx.kick.register();
 
     while !ctx.stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -377,14 +473,14 @@ fn run_vcpu_loop(mut vcpu: kvm_ioctls::VcpuFd, ctx: VcpuRunCtx) -> crate::error:
                             ctx.id
                         )));
                     }
-                    break;
+                    return Ok(crate::devices::PowerAction::Shutdown);
                 }
                 match ctx.pio.write(port, data)? {
-                    crate::devices::PowerAction::Reset | crate::devices::PowerAction::Shutdown => {
-                        request_stop(&ctx);
-                        break;
-                    }
                     crate::devices::PowerAction::None => {}
+                    action => {
+                        request_stop(&ctx);
+                        return Ok(action);
+                    }
                 }
             }
             kvm_ioctls::VcpuExit::IoIn(port, data) => {
@@ -411,7 +507,7 @@ fn run_vcpu_loop(mut vcpu: kvm_ioctls::VcpuFd, ctx: VcpuRunCtx) -> crate::error:
             kvm_ioctls::VcpuExit::Hlt => {
                 if ctx.exit_on_hlt {
                     request_stop(&ctx);
-                    break;
+                    return Ok(crate::devices::PowerAction::Shutdown);
                 }
                 if ctx.idle_exits_disabled {
                     continue;
@@ -420,12 +516,16 @@ fn run_vcpu_loop(mut vcpu: kvm_ioctls::VcpuFd, ctx: VcpuRunCtx) -> crate::error:
             }
             kvm_ioctls::VcpuExit::Shutdown => {
                 request_stop(&ctx);
-                break;
+                return Ok(crate::devices::PowerAction::Shutdown);
             }
             kvm_ioctls::VcpuExit::SystemEvent(event_type, _) => match event_type {
-                kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN | kvm_bindings::KVM_SYSTEM_EVENT_RESET => {
+                kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN => {
                     request_stop(&ctx);
-                    break;
+                    return Ok(crate::devices::PowerAction::Shutdown);
+                }
+                kvm_bindings::KVM_SYSTEM_EVENT_RESET => {
+                    request_stop(&ctx);
+                    return Ok(crate::devices::PowerAction::Reset);
                 }
                 other => {
                     request_stop(&ctx);
@@ -444,7 +544,7 @@ fn run_vcpu_loop(mut vcpu: kvm_ioctls::VcpuFd, ctx: VcpuRunCtx) -> crate::error:
             }
         }
     }
-    Ok(())
+    Ok(crate::devices::PowerAction::None)
 }
 
 fn request_stop(ctx: &VcpuRunCtx) {

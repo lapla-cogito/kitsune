@@ -18,6 +18,7 @@ pub use config::DEFAULT_KERNEL_CMDLINE;
 pub use config::INITRD_CMDLINE_EXTRA;
 pub use config::MAX_MEMORY_MIB;
 pub use config::MAX_VCPUS;
+pub use config::OnReset;
 pub use config::VmmConfig;
 pub use devices::VirtioBlock;
 pub use devices::VirtioNet;

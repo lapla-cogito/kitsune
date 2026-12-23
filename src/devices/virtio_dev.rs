@@ -7,6 +7,9 @@ pub(crate) trait VirtioState: Send {
     fn mmio(&self) -> &crate::devices::virtio_mmio::VirtioMmio;
     fn mmio_mut(&mut self) -> &mut crate::devices::virtio_mmio::VirtioMmio;
     fn copy_config(&self, dest: &mut [u8]) -> usize;
+    /// Forget what the device holds on behalf of the driver. The transport is reset apart from
+    /// this.
+    fn reset(&mut self) {}
 }
 
 enum WorkerSlot<T> {
@@ -99,6 +102,19 @@ impl<S: VirtioState, T: Send + 'static> VirtioDev<S, T> {
                 .map_err(|e| crate::error::Error::Virtio(e.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Return the device to its power-on state. Its interrupt on line `irq` and its queue
+    /// notifications then go through `vm`.
+    pub(crate) fn reset(&self, vm: &kvm_ioctls::VmFd, irq: u32) -> crate::error::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reset();
+        let mmio = state.mmio_mut();
+        mmio.reset();
+        mmio.register_irq(vm, irq)
+            .map_err(crate::error::Error::KvmIoctl)?;
+        mmio.register_ioeventfds(vm)
+            .map_err(crate::error::Error::KvmIoctl)
     }
 }
 

@@ -9,7 +9,7 @@ A KVM-based VMM written in Rust. Kitsune means "Fox" in Japanese.
 - Direct boot of Linux `vmlinux` (ELF) or `bzImage`
 - Serial console (COM1 <-> host stdin/stdout)
 - Minimal ACPI (MADT / IOAPIC, COM1, virtio-mmio devices)
-- Guest reboot via i8042 (`reboot=k`) and Intel CF9 (`reboot=p`)
+- Guest reboot via i8042 (`reboot=k`) and Intel CF9 (`reboot=p`): the machine is reset and boots again
 - Guest poweroff via ACPI S5 (`poweroff`)
 - Multi-vCPU (`--cpus`)
 - virtio-blk (raw disk as `/dev/vda`)
@@ -167,6 +167,7 @@ kitsune run --flat-binary <path> [--load-addr N] [--entry N]
 | `--cmdline` | Kernel command line | `console=ttyS0 reboot=k panic=1 pci=off nomodule` |
 | `--memory` | Guest RAM in MiB (kernel boot needs >= 32. Max 3328 so RAM ends at or before virtio-mmio at `0xd0000000`) | `256` |
 | `--cpus` | Number of guest vCPUs (1–32; flat binary requires 1) | `1` |
+| `--no-reboot` | Exit when the guest resets the machine instead of booting it again | off |
 | `--flat-binary` | Real-mode flat binary (mutually exclusive with `--kernel`) | - |
 | `--load-addr` / `--entry` | Flat-binary GPA / entry (`CS.base = 0`) | `0` |
 
@@ -174,6 +175,9 @@ When `--initrd` is set and the cmdline has no `rdinit=`, kitsune appends `rdinit
 Kernel boots always get minimal ACPI (MADT/IOAPIC + COM1).  
 With `--block` / `--tap` / `--vsock`, matching virtio-mmio devices are advertised in ACPI (and `virtio_mmio.device=` tokens are added for older kernels).  
 With `--block`, `root=/dev/vda rw` is appended if no `root=` is present.
+
+A guest reboot power-cycles the machine: vCPUs, memory, and devices return to their power-on state, and the kernel and initrd are read from their files again. Host-side resources (disk image, TAP, vsock socket) stay open, and vsock connections are closed.  
+With `panic=1` on the command line, a guest that panics reboots after one second. Pass `--no-reboot` to make kitsune exit on any guest reset instead.
 
 Guest COM1 (`0x3f8`) is wired to the host stdin/stdout. Do not redirect stdio if you need an interactive shell.
 
