@@ -753,11 +753,7 @@ impl<'a> Worker<'a> {
     fn pop(&mut self) -> Option<Popped<'a>> {
         let mut t = self.transport.lock().unwrap_or_else(|e| e.into_inner());
         self.epoch = t.mmio.reset_count();
-        let chain = t
-            .mmio
-            .queue_mut(QUEUE_REQUEST)
-            .filter(|queue| queue.ready())?
-            .pop_descriptor_chain(self.mem)?;
+        let chain = t.mmio.pop(QUEUE_REQUEST, self.mem)?;
         Some(Popped {
             chain,
             epoch: self.epoch,
@@ -1000,7 +996,7 @@ impl<'a> Worker<'a> {
             }
         }
         if published {
-            t.mmio.signal_used_queue()?;
+            t.mmio.signal_used(self.mem, [QUEUE_REQUEST])?;
         }
         result
     }
@@ -1195,7 +1191,6 @@ fn config_space(capacity_sectors: u64) -> [u8; CONFIG_LEN] {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd as _;
-    use virtio_queue::QueueT as _;
     use vm_memory::bytes::Bytes as _;
 
     #[test]
@@ -1256,15 +1251,12 @@ mod tests {
         assert!(super::to_off_t(1 << 30).is_ok());
     }
 
-    const DESC_F_NEXT: u16 = 1;
-    const DESC_F_WRITE: u16 = 2;
-
-    /// Guest layout: the virtqueue, then a header, a status byte and a data area per request.
-    const DESC_TABLE_ADDR: u64 = 0x1000;
-    const AVAIL_RING_ADDR: u64 = 0x2000;
-    const USED_RING_ADDR: u64 = 0x3000;
+    /// Guest layout: the virtqueue, then a header, a status byte, an indirect table and a data
+    /// area per request.
+    const QUEUE_ADDR: u64 = 0x1000;
     const HDR_ADDR: u64 = 0x1_0000;
     const STATUS_ADDR: u64 = 0x2_0000;
+    const INDIRECT_ADDR: u64 = 0x3_0000;
     const DATA_ADDR: u64 = 0x10_0000;
     const DATA_STRIDE: u64 = 0x1_0000;
     const MEM_SIZE: usize = 16 * 1024 * 1024;
@@ -1302,21 +1294,12 @@ mod tests {
                 super::QUEUE_MAX_SIZE,
             )
             .unwrap();
-            // DriverFeaturesSel selects the low word, DriverFeatures then sets it.
-            mmio.write(super::VIRTIO_MMIO_BASE + 0x24, &0u32.to_le_bytes(), &mem)
-                .unwrap();
-            mmio.write(
-                super::VIRTIO_MMIO_BASE + 0x20,
-                &(driver_features as u32).to_le_bytes(),
+            crate::devices::virtio_mmio::testing::activate(
+                &mut mmio,
                 &mem,
-            )
-            .unwrap();
-            let queue = mmio.queue_mut(super::QUEUE_REQUEST).unwrap();
-            queue.set_size(super::QUEUE_MAX_SIZE);
-            queue.set_desc_table_address(Some(DESC_TABLE_ADDR as u32), Some(0));
-            queue.set_avail_ring_address(Some(AVAIL_RING_ADDR as u32), Some(0));
-            queue.set_used_ring_address(Some(USED_RING_ADDR as u32), Some(0));
-            queue.set_ready(true);
+                driver_features,
+                &[queue()],
+            );
 
             Self {
                 mem,
@@ -1348,14 +1331,20 @@ mod tests {
         DATA_ADDR + u64::from(index) * DATA_STRIDE
     }
 
-    /// Make request `index` available: a header, an optional data descriptor `(addr, len)`, and
-    /// the status byte. Its chain starts at descriptor `3 * index`.
+    fn queue() -> crate::devices::virtio_mmio::testing::DriverQueue {
+        crate::devices::virtio_mmio::testing::DriverQueue::at(QUEUE_ADDR, super::QUEUE_MAX_SIZE)
+    }
+
+    /// Make request `index` available: a header, an optional data buffer `(addr, len)`, and the
+    /// status byte. Its chain starts at descriptor `3 * index`. With `indirect` set, the three
+    /// buffers are described by a table of their own.
     fn push(
         mem: &vm_memory::GuestMemoryMmap<()>,
         index: u16,
         type_: u32,
         sector: u64,
         data: Option<(u64, u32)>,
+        indirect: bool,
     ) {
         let hdr_addr = HDR_ADDR + u64::from(index) * 16;
         let status_addr = STATUS_ADDR + u64::from(index);
@@ -1371,35 +1360,19 @@ mod tests {
         mem.write_obj(0xffu8, vm_memory::GuestAddress(status_addr))
             .unwrap();
 
-        let head = index * 3;
-        let data_flags = if type_ == super::VIRTIO_BLK_T_OUT {
-            DESC_F_NEXT
-        } else {
-            DESC_F_NEXT | DESC_F_WRITE
-        };
-        [(hdr_addr, 16, DESC_F_NEXT)]
+        let device_writes_data = type_ != super::VIRTIO_BLK_T_OUT;
+        let buffers: Vec<_> = [(hdr_addr, 16, false)]
             .into_iter()
-            .chain(data.map(|(addr, len)| (addr, len, data_flags)))
-            .chain([(status_addr, 1, DESC_F_WRITE)])
-            .zip(head..)
-            .for_each(|((addr, len, flags), at)| {
-                mem.write_obj(
-                    virtio_queue::desc::split::Descriptor::new(addr, len, flags, at + 1),
-                    vm_memory::GuestAddress(DESC_TABLE_ADDR + u64::from(at) * 16),
-                )
-                .unwrap();
-            });
-
-        let avail_idx: u16 = mem
-            .read_obj(vm_memory::GuestAddress(AVAIL_RING_ADDR + 2))
-            .unwrap();
-        mem.write_obj(
-            head,
-            vm_memory::GuestAddress(AVAIL_RING_ADDR + 4 + u64::from(avail_idx) * 2),
-        )
-        .unwrap();
-        mem.write_obj(avail_idx + 1, vm_memory::GuestAddress(AVAIL_RING_ADDR + 2))
-            .unwrap();
+            .chain(data.map(|(addr, len)| (addr, len, device_writes_data)))
+            .chain([(status_addr, 1, true)])
+            .collect();
+        let head = index * 3;
+        if indirect {
+            let table = INDIRECT_ADDR + u64::from(index) * 64;
+            queue().offer_indirect(mem, head, table, &buffers);
+        } else {
+            queue().offer(mem, head, &buffers);
+        }
     }
 
     fn status(mem: &vm_memory::GuestMemoryMmap<()>, index: u16) -> u8 {
@@ -1408,21 +1381,12 @@ mod tests {
     }
 
     fn used_idx(mem: &vm_memory::GuestMemoryMmap<()>) -> u16 {
-        mem.read_obj(vm_memory::GuestAddress(USED_RING_ADDR + 2))
-            .unwrap()
+        queue().used_idx(mem)
     }
 
     /// Used length reported for request `index`, if it has been published.
     fn used_len(mem: &vm_memory::GuestMemoryMmap<()>, index: u16) -> Option<u32> {
-        (0..u64::from(used_idx(mem)))
-            .map(|n| {
-                let entry = USED_RING_ADDR + 4 + n * 8;
-                let id: u32 = mem.read_obj(vm_memory::GuestAddress(entry)).unwrap();
-                let len: u32 = mem.read_obj(vm_memory::GuestAddress(entry + 4)).unwrap();
-                (id, len)
-            })
-            .find(|&(id, _)| id == u32::from(index * 3))
-            .map(|(_, len)| len)
+        queue().used_len(mem, index * 3)
     }
 
     fn in_flight(worker: &super::Worker<'_>) -> usize {
@@ -1453,7 +1417,7 @@ mod tests {
     }
 
     /// Write a distinct block per request, then read every block back.
-    fn roundtrip(mut rig: Rig) {
+    fn roundtrip(rig: &mut Rig, indirect: bool) {
         const REQUESTS: u16 = 16;
         let pattern = |index: u16| vec![index as u8 + 1; BLOCK];
         let uses_ring = rig.disk.ring.is_some();
@@ -1469,6 +1433,7 @@ mod tests {
                 super::VIRTIO_BLK_T_OUT,
                 u64::from(i) * 8,
                 Some((data_addr(i), BLOCK as u32)),
+                indirect,
             );
         });
         assert_eq!(worker.admit(), usize::from(REQUESTS));
@@ -1499,6 +1464,7 @@ mod tests {
                 super::VIRTIO_BLK_T_IN,
                 u64::from(i) * 8,
                 Some((data_addr(index), BLOCK as u32)),
+                indirect,
             );
         });
         settle(&mut worker);
@@ -1517,14 +1483,60 @@ mod tests {
 
     #[test]
     fn requests_are_in_flight_together_and_roundtrip() {
-        roundtrip(Rig::new("roundtrip", false, 0));
+        roundtrip(&mut Rig::new("roundtrip", false, 0), false);
     }
 
     #[test]
     fn requests_roundtrip_without_io_uring() {
         let mut rig = Rig::new("blocking", false, 0);
         rig.disk.ring = None;
-        roundtrip(rig);
+        roundtrip(&mut rig, false);
+    }
+
+    #[test]
+    fn indirect_requests_roundtrip_with_event_idx() {
+        let features = crate::devices::virtio_mmio::VIRTIO_RING_F_INDIRECT_DESC
+            | crate::devices::virtio_mmio::VIRTIO_RING_F_EVENT_IDX;
+        let mut rig = Rig::new("ring", false, features);
+        roundtrip(&mut rig, true);
+        // Every chain was taken, so the next notification is wanted at the next buffer.
+        assert_eq!(queue().avail_event(&rig.mem), used_idx(&rig.mem));
+    }
+
+    #[test]
+    fn interrupts_wait_for_used_event() {
+        let features = crate::devices::virtio_mmio::VIRTIO_RING_F_EVENT_IDX;
+        let mut rig = Rig::new("used-event", false, features);
+        let mut worker = super::Worker::new(&rig.transport, &rig.mem, &mut rig.disk);
+        let interrupted = || {
+            crate::devices::virtio_mmio::testing::take_interrupt(
+                &mut rig.transport.lock().unwrap().mmio,
+            )
+        };
+        let read = |index: u16| {
+            push(
+                &rig.mem,
+                index,
+                super::VIRTIO_BLK_T_IN,
+                u64::from(index) * 8,
+                Some((data_addr(index), BLOCK as u32)),
+                false,
+            );
+        };
+
+        // The driver wants to hear about the fourth completion.
+        queue().set_used_event(&rig.mem, 3);
+        (0..4).for_each(read);
+        settle(&mut worker);
+        assert_eq!(used_idx(&rig.mem), 4);
+        assert!(interrupted());
+
+        // Nothing is due until the used index passes 100.
+        queue().set_used_event(&rig.mem, 100);
+        (4..8).for_each(read);
+        settle(&mut worker);
+        assert_eq!(used_idx(&rig.mem), 8);
+        assert!(!interrupted());
     }
 
     #[test]
@@ -1540,6 +1552,7 @@ mod tests {
                 super::VIRTIO_BLK_T_IN,
                 0,
                 Some((DATA_ADDR, LEN)),
+                false,
             );
         });
         // Two requests fill the budget. The third starts once one of them has finished.
@@ -1568,6 +1581,7 @@ mod tests {
                 super::VIRTIO_BLK_T_IN,
                 u64::from(i) * 8,
                 Some((data_addr(i), BLOCK as u32)),
+                false,
             );
         });
         assert_eq!(worker.admit(), usize::from(REQUESTS));
@@ -1600,17 +1614,19 @@ mod tests {
             super::VIRTIO_BLK_T_IN,
             past_end,
             Some((data_addr(0), BLOCK as u32)),
+            false,
         );
-        push(&rig.mem, 1, 0x7fff, 0, None);
+        push(&rig.mem, 1, 0x7fff, 0, None, false);
         push(
             &rig.mem,
             2,
             super::VIRTIO_BLK_T_GET_ID,
             0,
             Some((data_addr(2), super::DEVICE_ID_LEN as u32)),
+            false,
         );
         // FLUSH was not negotiated.
-        push(&rig.mem, 3, super::VIRTIO_BLK_T_FLUSH, 0, None);
+        push(&rig.mem, 3, super::VIRTIO_BLK_T_FLUSH, 0, None, false);
         settle(&mut worker);
 
         assert_eq!(used_idx(&rig.mem), 4);
@@ -1640,8 +1656,9 @@ mod tests {
                 super::VIRTIO_BLK_T_OUT,
                 0,
                 Some((data_addr(0), BLOCK as u32)),
+                false,
             );
-            push(&rig.mem, 1, super::VIRTIO_BLK_T_FLUSH, 0, None);
+            push(&rig.mem, 1, super::VIRTIO_BLK_T_FLUSH, 0, None, false);
             settle(&mut worker);
             assert_eq!(used_idx(&rig.mem), 2);
             (status(&rig.mem, 0), status(&rig.mem, 1))

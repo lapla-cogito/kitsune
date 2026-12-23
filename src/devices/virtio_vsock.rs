@@ -247,18 +247,21 @@ fn drive(state: &mut VsockState, mem: &vm_memory::GuestMemoryMmap<()>) -> crate:
         return Ok(());
     }
 
-    let mut used = pull_tx(state, mem)?;
-    if push_rx(state, mem)? {
-        used = true;
-    }
-    if state.need_reset_event && push_reset_event(state, mem)? {
+    let tx_used = pull_tx(state, mem)?;
+    let rx_used = push_rx(state, mem)?;
+    let event_used = state.need_reset_event && push_reset_event(state, mem)?;
+    if event_used {
         state.need_reset_event = false;
-        used = true;
     }
-    if used {
-        state.mmio.signal_used_queue()?;
-    }
-    Ok(())
+    let used = [
+        (QUEUE_TX, tx_used),
+        (QUEUE_RX, rx_used),
+        (QUEUE_EVENT, event_used),
+    ]
+    .into_iter()
+    .filter(|&(_, used)| used)
+    .map(|(queue, _)| queue);
+    state.mmio.signal_used(mem, used)
 }
 
 fn pull_tx(
@@ -266,19 +269,7 @@ fn pull_tx(
     mem: &vm_memory::GuestMemoryMmap<()>,
 ) -> crate::error::Result<bool> {
     let mut used = false;
-    loop {
-        let chain = {
-            let Some(queue) = state.mmio.queue_mut(QUEUE_TX) else {
-                break;
-            };
-            if !queue.ready() {
-                break;
-            }
-            queue.pop_descriptor_chain(mem)
-        };
-        let Some(chain) = chain else {
-            break;
-        };
+    while let Some(chain) = state.mmio.pop(QUEUE_TX, mem) {
         let head = chain.head_index();
         let mut reader = virtio_queue::Reader::new(mem, chain)
             .map_err(|err| crate::error::Error::Vsock(format!("tx chain: {err}")))?;
@@ -325,16 +316,7 @@ fn push_rx(
         if !state.mux.has_out() {
             break;
         }
-        let chain = {
-            let Some(queue) = state.mmio.queue_mut(QUEUE_RX) else {
-                break;
-            };
-            if !queue.ready() {
-                break;
-            }
-            queue.pop_descriptor_chain(mem)
-        };
-        let Some(chain) = chain else {
+        let Some(chain) = state.mmio.pop(QUEUE_RX, mem) else {
             break;
         };
         let head = chain.head_index();
@@ -397,16 +379,7 @@ fn push_reset_event(
     state: &mut VsockState,
     mem: &vm_memory::GuestMemoryMmap<()>,
 ) -> crate::error::Result<bool> {
-    let chain = {
-        let Some(queue) = state.mmio.queue_mut(QUEUE_EVENT) else {
-            return Ok(false);
-        };
-        if !queue.ready() {
-            return Ok(false);
-        }
-        queue.pop_descriptor_chain(mem)
-    };
-    let Some(chain) = chain else {
+    let Some(chain) = state.mmio.pop(QUEUE_EVENT, mem) else {
         return Ok(false);
     };
     let head = chain.head_index();
