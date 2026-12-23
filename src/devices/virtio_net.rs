@@ -105,6 +105,11 @@ impl super::virtio_dev::VirtioState for NetState {
         dest[..n].copy_from_slice(&cfg[..n]);
         cfg.len()
     }
+
+    fn reset(&mut self) {
+        self.pending_tx = None;
+        self.pending_rx_len = None;
+    }
 }
 
 impl VirtioNet {
@@ -236,6 +241,10 @@ impl super::mmio_device::MmioDevice for VirtioNet {
 
     fn stop(&self) -> crate::error::Result<()> {
         self.stop_worker()
+    }
+
+    fn reset(&self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()> {
+        self.dev.reset(vm, Self::IRQ)
     }
 }
 
@@ -936,6 +945,32 @@ mod tests {
         mem.read_slice(&mut got, vm_memory::GuestAddress(buffer_addr(1)))
             .unwrap();
         assert_eq!(got, frame(1));
+    }
+
+    #[test]
+    fn reset_forgets_the_frames_held_for_the_driver() {
+        use crate::devices::virtio_dev::VirtioState as _;
+
+        let (mem, mut state, mut peer) = device();
+        // One frame waits for a receive buffer, another for room in the TAP.
+        peer.write_all(&frame(1)).unwrap();
+        assert!(matches!(super::process_rx(&mut state, &mem), Ok(false)));
+        assert_eq!(state.pending_rx_len, Some(FRAME_LEN));
+        state.tx_scratch.extend_from_slice(&frame(2));
+        state.pending_tx = Some(super::PendingTx {
+            head: 7,
+            len: FRAME_LEN,
+        });
+
+        state.reset();
+
+        // Neither frame reaches the rings of the driver that comes next.
+        rx_queue().offer(&mem, 0, &[(buffer_addr(0), 2048, true)]);
+        assert!(matches!(super::process_tx(&mut state, &mem), Ok(false)));
+        assert!(matches!(super::process_rx(&mut state, &mem), Ok(false)));
+        assert_eq!(tx_queue().used_idx(&mem), 0);
+        assert_eq!(rx_queue().used_idx(&mem), 0);
+        assert_eq!(received(&mut peer), None);
     }
 
     /// Poll `done` until it holds, failing the test after a few seconds.

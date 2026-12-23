@@ -372,6 +372,10 @@ impl super::mmio_device::MmioDevice for VirtioBlock {
     fn stop(&self) -> crate::error::Result<()> {
         self.stop_worker()
     }
+
+    fn reset(&self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()> {
+        self.dev.reset(vm, Self::IRQ)
+    }
 }
 
 struct OpenedDisk {

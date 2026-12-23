@@ -21,4 +21,7 @@ pub(crate) trait MmioDevice: Send + Sync {
     ) -> crate::error::Result<()>;
     fn start(&self, mem: vm_memory::GuestMemoryMmap<()>) -> crate::error::Result<()>;
     fn stop(&self) -> crate::error::Result<()>;
+    /// Return a stopped device to its power-on state. From then on it raises its interrupt and
+    /// takes its notifications through `vm`.
+    fn reset(&self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()>;
 }

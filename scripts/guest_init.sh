@@ -20,6 +20,28 @@ echo "kitsune-cpus=$cpus"
 if [ "$cpus" -ge 2 ]; then
   echo "kitsune-smp-ok"
 fi
+# `kitsune.reboot` on the kernel cmdline asks pid 1 to reset the machine. With a disk, a
+# file on it tells the second boot apart, which powers off instead.
+case " $cmdline " in
+  *" kitsune.reboot "*)
+    mkdir -p /mnt
+    if [ -e /dev/vda ] \
+      && { mount -t ext4 /dev/vda /mnt 2>/dev/null || mount /dev/vda /mnt 2>/dev/null; }; then
+      if [ -e /mnt/kitsune-rebooted ]; then
+        rm /mnt/kitsune-rebooted
+        umount /mnt
+        echo "kitsune-reboot-ok"
+        poweroff -f
+      fi
+      touch /mnt/kitsune-rebooted
+      sync
+      umount /mnt
+    fi
+    echo "kitsune-reboot"
+    reboot -f
+    echo "kitsune-reboot-returned"
+    ;;
+esac
 if [ -e /dev/vda ]; then
   echo "kitsune-blk-ok"
   ro=0

@@ -16,6 +16,16 @@ impl PioBus {
         })
     }
 
+    /// Return every device on the bus to its power-on state and raise interrupts through `vm`.
+    pub(crate) fn reset(&self, vm: &kvm_ioctls::VmFd) -> crate::error::Result<()> {
+        self.serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(vm)?;
+        *self.legacy.lock().unwrap_or_else(|e| e.into_inner()) = super::legacy_io::LegacyIo::new();
+        Ok(())
+    }
+
     pub(crate) fn serial(&self) -> std::sync::Arc<std::sync::Mutex<super::serial::SerialConsole>> {
         std::sync::Arc::clone(&self.serial)
     }
